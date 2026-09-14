@@ -9039,6 +9039,14 @@ struct test_concat : public test_case {
             int dim = 2, int v = 0)
         : type(type), ne_a(ne_a), ne_b_d(ne_b_d), dim(dim), v(v) {}
 
+    double max_nmse_err() override {
+        return v & 16 ? 0.0 : test_case::max_nmse_err();
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        return v & 16 ? (std::memcmp(a, b, n * sizeof(float)) == 0 ? 0.0 : 1.0) : test_case::err(a, b, n);
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         auto ne_b = ne_a;
         ne_b[dim] = ne_b_d;
@@ -15668,6 +15676,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (int64_t state_width : { 1, 3, 4 }) {
+        for (int64_t ne_b_d : { 512, 1024, 2048 }) {
+            for (int64_t channels : { 31, 32, 33, 64, 65, 96, 97, 128, 129 }) {
+                test_cases.emplace_back(new test_concat(
+                    GGML_TYPE_F32, {state_width, channels, 1, 1}, ne_b_d, 0, 16));
+            }
+        }
+    }
+    for (int64_t state_width : { 1, 3, 4 }) {
+        test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {state_width, 64, 2, 1}, 2048, 0, 16));
+    }
+    for (int64_t ne_b_d : { 512, 1024, 2048 }) {
+        test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 1, 1}, ne_b_d, 0, 16));
+    }
+    for (int64_t ne_b_d : { 1, 31, 32, 511, 513, 1537 }) {
+        test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 64, 1, 1}, ne_b_d, 0, 16));
+    }
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 64, 1, 1}, 2048, 0, 0));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F16, {3, 64, 1, 1}, 2048, 0, 16));
+
     for (ggml_type type_a : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0 }) {
         for (int v : { 0, 4, 8, 12 }) {
             for (int dim : { 0, 1, 2, 3, }) {
@@ -17309,6 +17337,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                     GGML_PREC_F32, GGML_TYPE_F16));
             }
         }
+    }
+
+    // concat transpose fast path (dim 0, F32, b transposed)
+    for (int64_t ne_b_d : {512, 1024, 2048}) {
+        test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 1, 1}, ne_b_d, 0, 16));
     }
 
     // qwen3-30b-a3b
