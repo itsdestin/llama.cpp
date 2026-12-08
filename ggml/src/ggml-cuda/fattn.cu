@@ -308,7 +308,8 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc) || ggml_cuda_wmma_sparse_ok(cc, ncols1, ncols2)) && dst->src[5] == nullptr &&
+    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc) || ggml_cuda_wmma_sparse_ok(cc, ncols1, ncols2)) &&
+        dst->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(dst) &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
@@ -843,13 +844,25 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return BEST_FATTN_KERNEL_NONE;
     }
 
-    // the tile and vec kernels implement the indexed bias, the mma kernel does not
+    // the tile and vec kernels implement the indexed bias, the mma kernel only on AMD WMMA (HIP builds)
     if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
         float logit_softcap;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
             return BEST_FATTN_KERNEL_NONE;
         }
+#if defined(GGML_USE_HIP)
+        // WHY: the tile kernel limits a biased block to 8 queries and reads K/V once per Q head. The WMMA kernel shares
+        // K/V across the GQA group (ncols2) and uses wide tiles: same threshold as without a bias, see below.
+        if (amd_wmma_available(cc) && !kv_rows && logit_softcap == 0.0f && max_bias == 0.0f && mask->ne[2] == 1) {
+            const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+            // decode/verify: the vec and tile kernels read K/V once per Q head with a bias, the WMMA kernel once per
+            // GQA group of >= 4 Q heads (padded to 16 columns, the compute is cheap next to the K/V reads).
+            if (Q->ne[1]*ncols2 > 8 || ncols2 >= 4) {
+                return BEST_FATTN_KERNEL_MMA_F16;
+            }
+        }
+#endif // defined(GGML_USE_HIP)
         if (logit_softcap == 0.0f && Q->ne[1] == 1 && n_kv % FATTN_KQ_STRIDE == 0 &&
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;

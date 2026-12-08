@@ -16017,6 +16017,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
+    // WHY: shapes that take the MMA/WMMA kernel with a bias on AMD (Q columns * GQA columns > 8): the GQA column counts 1/2/4/8
+    // (a GQA ratio of 3 pads to 4 columns), a query count that does not fill the last tile, two streams and 1025 distance bins
+    // like Inkling 2. On other GPUs these run on the tile kernel.
+    for (int64_t gqa : {1, 2, 3, 8}) {
+        for (int64_t nb : {4, 37, 512}) {
+            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, gqa, 2048, nb, 1, 1025, false, false, GGML_TYPE_F16, 0.0f, false, true));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1536, 512, 1, 1025, false, false, GGML_TYPE_F16, 0.0f, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 2048,  33, 2,   33, false, true,  GGML_TYPE_F16, 0.0f, true,  false));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed( 64, 2, 3, 1024,  65, 2,   17, false, true,  GGML_TYPE_F16, 0.0f, false, true));
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1000, 100, 1,   17, false, true,  GGML_TYPE_Q8_0, 0.0f, false, true));
 
     // Head and KV tails in non-causal vision attention.
     test_cases.emplace_back(new test_flash_attn_ext(72, 72, 4, {1, 1}, 64, 65, false, false));
@@ -16622,6 +16634,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
     }
+
+    // Inkling 2 Mini attention with its relative-position bias: 8 K/V heads, GQA 3, head 128, 1025 distance bins.
+    // Global layers at the prefill ubatch 512, MTP/DFlash verify 4 and decode 1; the SWA layers see about 1536 cells.
+    for (int64_t kv : {4096, 16384, 65536}) {
+        for (int64_t nb : {1, 4, 512}) {
+            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, kv, nb, 1, 1025, false, false, GGML_TYPE_F16, 0.0f, false, true));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1536, 512, 1, 1025, false, false, GGML_TYPE_F16, 0.0f, false, true));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));
