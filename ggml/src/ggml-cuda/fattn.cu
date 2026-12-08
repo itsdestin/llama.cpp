@@ -192,6 +192,18 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
 }
 #endif // GGML_USE_HIP
 
+// WHY (experiment): RDNA3/3.5 WMMA GPUs (e.g. gfx1151 Strix Halo) were excluded from the sparse
+// (top-k selected) flash-attention path, so QSA models ran dense attention over the whole cache.
+// GGML_HIP_RDNA_SPARSE=1 enables the (DKQ=256, ncols1=8, ncols2=8) sparse MMA variant on WMMA; the only
+// WMMA-legal one because WMMA builds compile no code for ncols1*ncols2 < 16. Default off = upstream behaviour.
+static bool ggml_cuda_rdna_sparse_enabled() {
+    static const bool v = [] { const char * e = getenv("GGML_HIP_RDNA_SPARSE"); return e && atoi(e) != 0; }();
+    return v;
+}
+static bool ggml_cuda_wmma_sparse_ok(const int cc, const int ncols1, const int ncols2) {
+    return ggml_cuda_rdna_sparse_enabled() && amd_wmma_available(cc) && ncols1*ncols2 >= 16;
+}
+
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
 #ifdef GGML_USE_MUSA
     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
@@ -217,7 +229,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
+    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc) || ggml_cuda_wmma_sparse_ok(cc, ncols1, ncols2)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
@@ -235,6 +247,20 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
         if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
             ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 1, ncols2, type_K, type_V>(ctx, dst);
+            return;
+        }
+    }
+#endif // !defined(GGML_USE_MUSA)
+
+#if !defined(GGML_USE_MUSA)
+    // WHY: on WMMA only the 8x8 sparse tile exists; pad small batches into it when sparse applies.
+    if constexpr (ncols2 == 8 && ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 8, 8)) {
+        // measured on gfx1151 (test-backend-ops perf): padding 1 query into the 8x8 tile is slower than the dense
+        // kernel at every depth; 4 queries (MTP verify) win only from ~32k cells (16x the selection) upward.
+        if (amd_wmma_available(cc) && Q->ne[1] >= 2 && Q->ne[1] <= 8 &&
+                dst->src[1]->ne[1] >= 16LL*ggml_get_op_params_i32(dst, 4) &&
+                ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8, 8, type_K, type_V>(ctx, dst);
             return;
         }
     }
@@ -855,6 +881,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (Q->ne[0] > 256 && gqa_opt_applies && Q->ne[1] * ncols2 > 128) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
+    }
+
+    // WHY: with GGML_HIP_RDNA_SPARSE, decode/verify on WMMA uses the sparse 8x8 MMA tile instead of dense vec/tile.
+    if (amd_wmma_available(cc) && gqa_opt_applies && ncols2 == 8 && Q->ne[1] >= 2 &&
+            (Q->ne[1] > 8 || K->ne[1] >= 16LL*ggml_get_op_params_i32(dst, 4)) &&
+            ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(Q->ne[0], V->ne[0], 8, 8) &&
+            ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
     }
 
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
