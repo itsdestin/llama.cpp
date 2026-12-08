@@ -15433,6 +15433,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_concat(GGML_TYPE_Q8_0, {8192, 2, 1, 1}, dim == 0 ? 4096 : 1, dim, 0));
     }
 
+    // recurrent conv input: concat(state, transpose(x), 0) with many channels (tiled transpose path)
+    for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_concat(t, {3, 8192, 1, 1}, 512, 0, 16));
+        test_cases.emplace_back(new test_concat(t, {3, 8192, 1, 1}, 1, 0, 16));
+        test_cases.emplace_back(new test_concat(t, {5, 77, 3, 2}, 45, 0, 16));
+    }
+
     // contiguous with ne[3] > 65535 (CUDA grid y limit)
     test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {4, 2, 1, 70000}, 2, 2, 0));
 
@@ -15671,6 +15678,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_arange(GGML_TYPE_F32, -1.0f, -1.0f + n * 0.25f, 0.25f));
     }
     test_cases.emplace_back(new test_arange(GGML_TYPE_F32, 0.0f, 1048576.0f, 1.0f));
+    test_cases.emplace_back(new test_concat(GGML_TYPE_F32, {3, 8192, 1, 1}, 512, 0, 16)); // qwen4 conv input
     test_cases.emplace_back(new test_timestep_embedding());
     // Exceeds 65535 workgroups even with 1024 invocations per workgroup.
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

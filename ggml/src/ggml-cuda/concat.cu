@@ -251,8 +251,74 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     }
 }
 
+// WHY: recurrent models (Qwen3-Next/Qwen4 DeltaNet, Mamba-style short convs) build their conv input as
+// concat(state, transpose(x), dim 0). src1 is then contiguous along dim 1, not dim 0, and the generic
+// non-contiguous kernel reads it with a stride of a whole row per thread (one cache line per element):
+// ~6x below memory bandwidth on gfx1151. This kernel transposes through shared memory in 32x32 tiles so
+// both the src1 reads (along dim 1) and the dst writes (along dim 0) are coalesced.
+#define CONCAT_T_TILE 32
+#define CONCAT_T_ROWS 8
+template <typename T>
+static __global__ void __launch_bounds__(CONCAT_T_TILE*CONCAT_T_ROWS)
+    concat_dim0_src1_transposed(
+        const char * __restrict__ src0, const char * __restrict__ src1, char * __restrict__ dst,
+        const int64_t ne00, const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t ne3,
+        const uint64_t nb00, const uint64_t nb01, const uint64_t nb02, const uint64_t nb03,
+        const uint64_t nb10, const uint64_t nb12, const uint64_t nb13,
+        const uint64_t nb1, const uint64_t nb2, const uint64_t nb3) {
+    __shared__ T tile[CONCAT_T_TILE][CONCAT_T_TILE + 1];
+
+    const int64_t i0b = (int64_t) blockIdx.x * CONCAT_T_TILE;
+    const int64_t i1b = (int64_t) blockIdx.y * CONCAT_T_TILE;
+
+    for (int64_t i23 = blockIdx.z; i23 < ne2*ne3; i23 += gridDim.z) {
+        const int64_t i2 = i23 % ne2;
+        const int64_t i3 = i23 / ne2;
+
+        // load: consecutive threadIdx.x walk dim 1 (contiguous in src1)
+        const int64_t i1 = i1b + threadIdx.x;
+        for (int j = threadIdx.y; j < CONCAT_T_TILE; j += CONCAT_T_ROWS) {
+            const int64_t i0 = i0b + j;
+            if (i0 < ne0 && i1 < ne1) {
+                const char * x = i0 < ne00
+                    ? src0 + i3*nb03 + i2*nb02 + i1*nb01 + i0*nb00
+                    : src1 + i3*nb13 + i2*nb12 + i1*sizeof(T) + (i0 - ne00)*nb10;
+                tile[j][threadIdx.x] = *(const T *) x;
+            }
+        }
+        __syncthreads();
+
+        // store: consecutive threadIdx.x walk dim 0 (contiguous in dst)
+        const int64_t o0 = i0b + threadIdx.x;
+        for (int j = threadIdx.y; j < CONCAT_T_TILE; j += CONCAT_T_ROWS) {
+            const int64_t o1 = i1b + j;
+            if (o0 < ne0 && o1 < ne1) {
+                *(T *) (dst + i3*nb3 + i2*nb2 + o1*nb1 + o0*sizeof(T)) = tile[threadIdx.x][j];
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
+    // WHY (rdna35-max): gated to RDNA3.5 (as the competing upstream PR #28303 is) so every other GPU keeps its old path
+    // until the tiled kernel is measured there; any width and element size is accepted, unlike #28303's 512/1024/2048 F32 only.
+    if (dim == 0 && GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ggml_cuda_get_device()].cc) &&
+            !ggml_is_quantized(src0->type) && dst->nb[0] == sizeof(T) &&
+            src1->nb[1] == sizeof(T) && src1->nb[0] != sizeof(T) && src1->ne[1] >= CONCAT_T_TILE &&
+            (dst->ne[1] + CONCAT_T_TILE - 1)/CONCAT_T_TILE <= 65535) {
+        const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+        const dim3 grid((ne0 + CONCAT_T_TILE - 1)/CONCAT_T_TILE, (ne1 + CONCAT_T_TILE - 1)/CONCAT_T_TILE,
+                        std::min<int64_t>(ne2*ne3, 65535));
+        concat_dim0_src1_transposed<T><<<grid, dim3(CONCAT_T_TILE, CONCAT_T_ROWS, 1), 0, stream>>>(
+            (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
+            src0->ne[0], ne0, ne1, ne2, ne3,
+            src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+            src1->nb[0], src1->nb[2], src1->nb[3],
+            dst->nb[1], dst->nb[2], dst->nb[3]);
+        return;
+    }
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
         concat_cont_cuda<T>(src0, src1, dst, dim, stream);
     } else if (dim == 3 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
