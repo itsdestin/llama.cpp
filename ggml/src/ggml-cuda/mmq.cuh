@@ -1057,11 +1057,14 @@ static __global__ void mul_mat_q(
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const uint3 ntj, const uint3 ntizw) {
 
-#ifdef TURING_MMA_AVAILABLE
+    // The fused write-back needs accumulators l and l + ne/2 to hold rows r and r + 8 of the same column.
+    // That holds for the NVIDIA MMA layout and for the RDNA3/RDNA3.5 WMMA C layout (row 2*l + lane/16),
+    // but not for RDNA4 (row 8*(lane/16) + l) or CDNA, see ggml_cuda_mmq_write_back_mma.
+#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_256B_AVAILABLE)
     constexpr bool fusion_available = true;
 #else
     constexpr bool fusion_available = false;
-#endif // TURING_MMA_AVAILABLE
+#endif // defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_256B_AVAILABLE)
 #ifdef BLACKWELL_MMA_AVAILABLE
     constexpr bool native_fp4_available = true;
 #else

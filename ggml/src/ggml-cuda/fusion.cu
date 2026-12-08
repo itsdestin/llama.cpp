@@ -264,8 +264,11 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
         return false;
     }
 
-    // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
-    return turing_mma_available(ggml_cuda_info().devices[device].cc);
+    // The fused write-back relies on the MMA accumulator layout pairing rows r and r + 8 in one thread:
+    // NVIDIA MMA and the RDNA3 WMMA C layout (see mul_mat_q). On AMD enabled for RDNA3.5 (gfx115x) only;
+    // RDNA3.0 shares the layout and device code but keeps the unfused path until it is benchmarked.
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return turing_mma_available(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc);
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
