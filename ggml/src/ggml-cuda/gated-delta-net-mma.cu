@@ -443,7 +443,14 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
-        if (a.n_tokens < 2048) {
+        // WHY: the 2048 cut-off came from #29353, which benchmarked Strix Halo only at -ub 2048, so it is the
+        // one size that was tested rather than a measured break-even. Both paths keep the same grid
+        // (H * n_seqs * 2 blocks) and their work grows linearly with n_tokens, so the chunked path's advantage
+        // per token does not depend on the ubatch size beyond its fixed setup; at 512 tokens there are already
+        // 32 chunks of 16. With the default -ub 512 (and the 512/1024 chunks llama-server uses) the old cut-off
+        // sent every prompt ubatch to the serial per-token kernel. Break-even to be confirmed with
+        // `test-backend-ops perf -o GATED_DELTA_NET` (Qwen4-shaped cases below).
+        if (a.n_tokens < 512) {
             return gdn_path::ar;
         }
         return init<16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
