@@ -38,6 +38,7 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_GCN,
     MMVQ_PARAMETERS_RDNA1,
     MMVQ_PARAMETERS_RDNA2,
+    MMVQ_PARAMETERS_RDNA3_5,
     MMVQ_PARAMETERS_RDNA3_0,
     MMVQ_PARAMETERS_RDNA4,
     MMVQ_PARAMETERS_GB10,
@@ -51,7 +52,9 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
     return MMVQ_PARAMETERS_RDNA3_0;
 #elif defined(RDNA1)
     return MMVQ_PARAMETERS_RDNA1;
-#elif defined(RDNA2) || defined(RDNA3_5) || defined(RDNA4_M)
+#elif defined(RDNA3_5)
+    return MMVQ_PARAMETERS_RDNA3_5;
+#elif defined(RDNA2) || defined(RDNA4_M)
     return MMVQ_PARAMETERS_RDNA2;
 #elif defined(GCN) || defined(CDNA)
     return MMVQ_PARAMETERS_GCN;
@@ -78,7 +81,10 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
     if (GGML_CUDA_CC_IS_RDNA1(cc)) {
         return MMVQ_PARAMETERS_RDNA1;
     }
-    if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+        return MMVQ_PARAMETERS_RDNA3_5;
+    }
+    if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
         return MMVQ_PARAMETERS_RDNA2;
     }
     if (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc)) {
@@ -515,6 +521,12 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         }
         return 1;
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+        // WHY: one warp per row is right when a matvec has thousands of rows, but a long-K matvec with few rows
+        // (hc down-inject: 260 rows x K=8192) leaves most of the 160 SIMDs idle and is bound by the 32-iteration
+        // dependent load chain of its few waves. The host sets halve_iters for those shapes: 4 warps split K.
+        return ncols_dst == 1 && halve_iters ? 4 : 1;
+    }
     if (table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
@@ -601,6 +613,12 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+        // WHY: a short row (hc up-projection K=256, MoE down K=512) is 1-2 loads per lane, so a one-row wave lives
+        // ~1 us and the kernel is bound by launching 8k-16k tiny waves. The host sets small_k for those shapes:
+        // 4 independent rows per wave = 4x fewer waves, 4x more loads in flight per wave. Wider (ncols_dst > 1) keeps 1 row.
+        return ncols_dst == 1 && small_k ? 4 : 1;
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
@@ -1216,7 +1234,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int     blocks_per_row_x      = ncols_x / qk;
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
 
+    // DROP BEFORE MERGE once the defaults are measured: sweep knobs for the RDNA3.5 shape rules below (0 turns a rule off)
+    static const int rdna35_rows4_iters = getenv("GGML_CUDA_MMVQ_ROWS4_ITERS") ? atoi(getenv("GGML_CUDA_MMVQ_ROWS4_ITERS")) : 2;
+    static const int rdna35_wide_blocks = getenv("GGML_CUDA_MMVQ_WIDE_BLOCKS") ? atoi(getenv("GGML_CUDA_MMVQ_WIDE_BLOCKS")) : 512;
+
     const auto should_use_small_k = [&](int c_ncols_dst) {
+        if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+            // rows that fit in a couple of wave-iterations; 4 rows per block must divide the matrix (no tail guard on loads)
+            return c_ncols_dst == 1 && blocks_per_row_x <= rdna35_rows4_iters*blocks_per_iter_1warp && nrows_x % 4 == 0;
+        }
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
@@ -1255,6 +1281,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
     const auto should_halve_iters = [&] {
+        if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+            // few rows, long K, no expert gather: not enough waves to hide the load latency of the K loop
+            return !has_ids && blocks_per_row_x >= 8*blocks_per_iter_1warp &&
+                   int64_t(nrows_x)*nchannels_dst*nsamples_dst <= rdna35_wide_blocks;
+        }
         if (table_id != MMVQ_PARAMETERS_GB10) {
             return false;
         }
@@ -1296,7 +1327,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 // Types the table does not promote would compile a second, identical kernel.
                 constexpr bool c_promoted =
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
+                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false)
+#ifdef GGML_USE_HIP
+                    || calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_RDNA3_5, false, true) !=
+                       calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_RDNA3_5, false, false)
+#endif // GGML_USE_HIP
+                    ;
 
                 constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
 

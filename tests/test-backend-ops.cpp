@@ -15354,6 +15354,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 64, 16, 3*ggml_blck_size(type_a)));
     }
 
+    // WHY: RDNA3.5 MMVQ shape rules (few rows x long K -> 4 warps per row; short rows -> 4 rows per wave; rows % 4 != 0 stays 1 row)
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q5_1}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, 1, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, 1, 8192, {3, 2}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 256, 1, 512,  {3, 2}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 18,  1, 512,  {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 2048, 1, 512));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 18,   1, 512));
+        test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 16, 4, false, 768, 1, 512, 1));
+    }
+
     // Test IQP panel path for all grid IQ types
     for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS}) {
@@ -17425,6 +17436,34 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     for (int64_t n : {512, 2048}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2048, n, 2048, {1, 1}, {1, 1}));
+    }
+    // WHY: single-token decode matvecs of Qwen4-35B-A3B, Inkling 2 Mini and Qwen3.8 Flash-Next (rows m, row length k).
+    // {1,1} = one weight matrix (as in the model: a dependent launch, weights may sit in the 32 MB MALL for the small ones);
+    // {16,1} = 16 distinct weight matrices in one launch (cold DRAM streaming, but more waves than the model has). GB/s = bytes(m*k) / time_us.
+    {
+        struct mv { ggml_type t; int64_t m, k; };
+        const mv dense[] = {
+            {GGML_TYPE_Q8_0, 12288, 2048}, {GGML_TYPE_Q8_0, 2048, 4096}, {GGML_TYPE_Q8_0, 8192, 2048}, {GGML_TYPE_Q8_0, 512, 2048},
+            {GGML_TYPE_Q8_0, 2048, 512},   {GGML_TYPE_Q8_0, 8192, 256},  {GGML_TYPE_Q8_0, 260, 8192},  {GGML_TYPE_Q8_0, 64, 2048},
+            {GGML_TYPE_Q5_K, 2048, 4096},  {GGML_TYPE_Q6_K, 248320, 2048},                                     // Qwen4 (+ output head)
+            {GGML_TYPE_Q8_0, 3072, 2304},  {GGML_TYPE_Q8_0, 2304, 3072}, {GGML_TYPE_Q8_0, 1024, 2304}, {GGML_TYPE_Q8_0, 201024, 2304}, // Inkling
+            {GGML_TYPE_Q8_0, 10240, 2560}, {GGML_TYPE_Q8_0, 2560, 6144}, {GGML_TYPE_Q8_0, 2560, 640}, {GGML_TYPE_Q8_0, 320, 10240},
+            {GGML_TYPE_Q8_0, 10240, 320},  {GGML_TYPE_Q8_0, 248320, 2560},                                    // Flash-Next
+        };
+        for (const mv & x : dense) {
+            for (int64_t L : {1, 16}) {
+                test_cases.emplace_back(new test_mul_mat(x.t, GGML_TYPE_F32, x.m, 1, x.k, {L, 1}, {1, 1}));
+            }
+        }
+        struct mid { ggml_type t; int n_mats, n_used; int64_t m, k; };
+        const mid moe[] = {
+            {GGML_TYPE_Q4_K, 256, 8, 512, 2048},  {GGML_TYPE_Q5_K, 256, 8, 512, 2048}, {GGML_TYPE_Q6_K, 256, 8, 2048, 512},  {GGML_TYPE_Q5_K, 256, 8, 2048, 512}, // Qwen4
+            {GGML_TYPE_NVFP4, 128, 8, 2304, 2304}, {GGML_TYPE_NVFP4, 128, 8, 2304, 1152}, {GGML_TYPE_Q8_0, 128, 8, 2304, 2304}, {GGML_TYPE_Q8_0, 128, 8, 2304, 1152}, // Inkling
+            {GGML_TYPE_Q4_K, 512, 10, 640, 2560}, {GGML_TYPE_Q5_1, 512, 10, 2560, 640}, // Flash-Next
+        };
+        for (const mid & x : moe) {
+            test_cases.emplace_back(new test_mul_mat_id(x.t, GGML_TYPE_F32, x.n_mats, x.n_used, false, x.m, 1, x.k));
+        }
     }
 
     // qwen3-30b-a3b
