@@ -1043,33 +1043,77 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
-    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
+    // WHY: Q6_K scales are int8 per 16 values but the q8_1 activation scale is per 32, so two k16 MMAs share dB.
+    // The old per-k16 epilogue (C*sc*d*dB, with the int8 scale and d re-read from LDS for every accumulator element)
+    // cost ~35 VALU instructions per WMMA vs ~18 for Q4_K; on RDNA3/3.5 WMMA runs on the VALU, so that epilogue
+    // bounded the Q6_K MoE/dense matmuls (the 32-bit int multiply C*sc is also quarter rate). The pair is combined
+    // exactly in int32 first (|C*sc| < 2^24, two of them fit easily), then converted once: sum += float(C0*sc0 + C1*sc1) * (d*dB). Same math as the Turing path.
+    static_assert(MMQ_TILE_NE_K % QI8_1 == 0 && QI8_1 == 8, "k16 pairs must cover one q8_1 scale");
+    // not unrolled: when the compiler unrolled this loop it interleaved the next tile's global loads with the MMAs
+    // and issued them one at a time (one s_waitcnt vmcnt per load) instead of batched
+#pragma unroll 1
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
         const int k0 = k00 + k01;
 
-        tile_A A[ntx];
+        tile_A A0[ntx];
+        tile_A A1[ntx];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
-            load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+            load_ldmatrix(A0[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0,     sram_stride);
+            load_ldmatrix(A1[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0 + 4, sram_stride);
+        }
+
+        // scales of this k32 step (the two k16 scales are neighbouring int8, d is per row), read once per accumulator
+        // row instead of once per j0 tile. Only up to J = 64: wider tiles have no registers to spare (J >= 96 spilled).
+        constexpr bool hoist_scales = J <= 64;
+        int   sc0[hoist_scales ? ntx : 1][hoist_scales ? tile_C::ne : 1];
+        int   sc1[hoist_scales ? ntx : 1][hoist_scales ? tile_C::ne : 1];
+        float dA [hoist_scales ? ntx : 1][hoist_scales ? tile_C::ne : 1];
+        if constexpr (hoist_scales) {
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    const int      i  = i0 + n*tile_C::I + tile_C::get_i(l);
+                    const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16) + k01/4;
+                    sc0[n][l] = sc[0];
+                    sc1[n][l] = sc[1];
+                    dA [n][l] = x_df[i*sram_stride];
+                }
+            }
         }
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            tile_B B;
-            load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+            tile_B B0;
+            tile_B B1;
+            load_ldmatrix(B0, y_qs + j0*MMQ_TILE_Y_K + k01,     MMQ_TILE_Y_K);
+            load_ldmatrix(B1, y_qs + j0*MMQ_TILE_Y_K + k01 + 4, MMQ_TILE_Y_K);
 
             const int j = j0 + tile_C::get_j(0);
             const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
 
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
-                tile_C C;
-                mma(C, A[n], B);
+                tile_C C0;
+                tile_C C1;
+                mma(C0, A0[n], B0);
+                mma(C1, A1[n], B1);
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                    const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * sc[k01/4] * x_df[i*sram_stride] * dB;
+                    int   s0, s1;
+                    float d;
+                    if constexpr (hoist_scales) {
+                        s0 = sc0[n][l]; s1 = sc1[n][l]; d = dA[n][l];
+                    } else {
+                        const int      i  = i0 + n*tile_C::I + tile_C::get_i(l);
+                        const int8_t * sc = (const int8_t *) (x_sc + i*sram_stride + k00/16) + k01/4;
+                        s0 = sc[0]; s1 = sc[1]; d = x_df[i*sram_stride];
+                    }
+                    // __mul24: full-rate v_mul_i32_i24 instead of the quarter-rate 32-bit multiply; |C| < 2^17, |sc| < 2^7
+                    const int isum = __mul24(C0.x[l], s0) + __mul24(C1.x[l], s1);
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += (float) isum * (d * dB);
                 }
             }
         }
