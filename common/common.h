@@ -431,7 +431,13 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        // WHY: a lookup draft (ngram-mod, up to 64 tokens) verified in the same batch must also fit the recurrent
+        // replay window, else the server falls back to a full state checkpoint + restore + re-decode on every partial accept
+        uint32_t n = draft.n_max;
+        if (std::find(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != types.end()) {
+            n = std::max<uint32_t>(n, std::max(0, ngram_mod.n_max));
+        }
+        return needs_rs_seq ? n : 0u;
     }
 };
 

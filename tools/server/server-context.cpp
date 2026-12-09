@@ -47,6 +47,19 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// WHY (spec-big): LLAMA_SPEC_PROF=1 reports where a speculative round's time goes (draft chain, target verify by batch
+// width, draft-context catch-up, sample/accept/rollback), so draft-length and verify-cost decisions rest on measurements.
+// Every phase is bracketed by a sync; off by default (no syncs, no output).
+struct spec_prof_t {
+    bool on = getenv("LLAMA_SPEC_PROF") != nullptr;
+    double t_draft = 0, t_proc = 0, t_acc = 0; int64_t n_rounds = 0, n_draft_tok = 0;
+    double t_dec[17] = {}; int64_t n_dec[17] = {};
+    int64_t t0 = 0;
+    void start() { t0 = ggml_time_us(); }
+    double lap() { const int64_t t = ggml_time_us(); const double d = (t - t0) / 1000.0; t0 = t; return d; }
+};
+static spec_prof_t g_sp;
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -837,6 +850,19 @@ struct server_slot {
         }
 
         common_speculative_print_stats(spec);
+
+        if (g_sp.on && g_sp.n_rounds > 0) {
+            double t_dec = 0; int64_t n_dec = 0;
+            for (int w = 2; w <= 16; ++w) { t_dec += g_sp.t_dec[w]; n_dec += g_sp.n_dec[w]; }
+            SLT_INF(*this, "SPECPROF rounds=%lld drafted=%lld draft_ms/round=%.2f (per draft token %.2f) verify_ms/round=%.2f catchup_ms/round=%.2f accept_ms/round=%.3f\n",
+                    (long long) g_sp.n_rounds, (long long) g_sp.n_draft_tok, g_sp.t_draft / g_sp.n_rounds,
+                    g_sp.n_draft_tok ? g_sp.t_draft / g_sp.n_draft_tok : 0.0, t_dec / std::max<int64_t>(n_dec, 1),
+                    g_sp.t_proc / g_sp.n_rounds, g_sp.t_acc / g_sp.n_rounds);
+            for (int w = 1; w <= 16; ++w) {
+                if (g_sp.n_dec[w]) SLT_INF(*this, "SPECPROF verify width %2d: n=%5lld mean %.2f ms\n", w, (long long) g_sp.n_dec[w], g_sp.t_dec[w] / g_sp.n_dec[w]);
+            }
+        }
+        if (g_sp.on) { g_sp = spec_prof_t(); }
     }
 
     json to_json(bool only_metrics = false) const {
@@ -3918,9 +3944,11 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            if (g_sp.on) { g_sp.start(); }
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+            if (g_sp.on) { g_sp.t_draft += g_sp.lap(); g_sp.n_rounds++; for (auto * sl : drafting) g_sp.n_draft_tok += sl->spec_draft.size(); }
         }
 
         // make checkpoints if needed
@@ -4676,12 +4704,14 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        if (g_sp.on) { g_sp.start(); }
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (g_sp.on) { const int w = (int) batch.view.size(); if (w <= 16) { g_sp.t_dec[w] += g_sp.lap(); g_sp.n_dec[w]++; } }
 
         if (ret != 0) {
             {
@@ -4741,9 +4771,11 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            if (g_sp.on) { g_sp.start(); }
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
             });
+            if (g_sp.on) { llama_synchronize(ctx_dft); g_sp.t_proc += g_sp.lap(); }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
@@ -4928,6 +4960,7 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
+                if (g_sp.on) { g_sp.start(); }
                 if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
@@ -4942,6 +4975,7 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+                if (g_sp.on) { g_sp.t_acc += g_sp.lap(); }
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
