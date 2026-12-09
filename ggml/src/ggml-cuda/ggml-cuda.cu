@@ -3656,10 +3656,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cgraph);
 #endif
 
-    static bool enable_graph_optimization = [] {
-        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
-        return env != nullptr && atoi(env) == 1;
-    }();
+    // WHY (rdna35-max, idea from AMD-Ecosystem fork discussions #26380: graph optimization on by default for RDNA3.5, their
+    // "#56"): the multi-stream graph reordering is opt-in upstream; on RDNA3.5 it is on unless GGML_CUDA_GRAPH_OPT=0.
+    // Other GPUs keep the upstream default (off unless =1). Ablate with GGML_CUDA_GRAPH_OPT=0.
+    static const char * graph_opt_env = getenv("GGML_CUDA_GRAPH_OPT");
+    const bool enable_graph_optimization = graph_opt_env != nullptr ? atoi(graph_opt_env) == 1 :
+        GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc);
 
     if (!enable_graph_optimization) {
         return;
