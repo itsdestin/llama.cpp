@@ -445,23 +445,36 @@ static constexpr __device__ int ggml_cuda_get_max_cpy_bytes() {
 #endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
 }
 
+// HIP: call the plain wave builtins. ROCm's __shfl*_sync/__ballot_sync wrap them in a __hip_check_mask
+// waterfall loop that the compiler does not fully remove even for the constant full mask, which made FA,
+// gated delta net and softmax up to ~50% slower on RDNA3.5 after the switch to the _sync builtins
+// (ggml-org/llama.cpp#33603). Every caller passes the full mask, so the plain builtins are equivalent.
+#if defined(GGML_USE_HIP)
+#define GGML_CUDA_WARP_OP(sync_call, plain_call) plain_call
+#else
+#define GGML_CUDA_WARP_OP(sync_call, plain_call) sync_call
+#endif // defined(GGML_USE_HIP)
+
 template <typename T>
 static __device__ __forceinline__ T ggml_cuda_shfl(T value, int src_lane, int width = ggml_cuda_get_physical_warp_size(), ggml_cuda_thread_mask_t mask = GGML_CUDA_FULL_THREAD_MASK) {
-    return __shfl_sync(mask, value, src_lane, width);
+    GGML_UNUSED(mask);
+    return GGML_CUDA_WARP_OP(__shfl_sync(mask, value, src_lane, width), __shfl(value, src_lane, width));
 }
 
 template <typename T>
 static __device__ __forceinline__ T ggml_cuda_shfl_up(T value, unsigned delta, int width = ggml_cuda_get_physical_warp_size(), ggml_cuda_thread_mask_t mask = GGML_CUDA_FULL_THREAD_MASK) {
-    return __shfl_up_sync(mask, value, delta, width);
+    GGML_UNUSED(mask);
+    return GGML_CUDA_WARP_OP(__shfl_up_sync(mask, value, delta, width), __shfl_up(value, delta, width));
 }
 
 template <typename T>
 static __device__ __forceinline__ T ggml_cuda_shfl_xor(T value, int lane_mask, int width = ggml_cuda_get_physical_warp_size(), ggml_cuda_thread_mask_t mask = GGML_CUDA_FULL_THREAD_MASK) {
-    return __shfl_xor_sync(mask, value, lane_mask, width);
+    GGML_UNUSED(mask);
+    return GGML_CUDA_WARP_OP(__shfl_xor_sync(mask, value, lane_mask, width), __shfl_xor(value, lane_mask, width));
 }
 
 static __device__ __forceinline__ ggml_cuda_thread_mask_t ggml_cuda_ballot(int predicate, ggml_cuda_thread_mask_t mask = GGML_CUDA_FULL_THREAD_MASK) {
-    return __ballot_sync(mask, predicate);
+    return GGML_CUDA_WARP_OP(__ballot_sync(mask, predicate), __ballot(predicate) & mask);
 }
 
 static __device__ __forceinline__ int ggml_cuda_popc(ggml_cuda_thread_mask_t x) {
@@ -475,12 +488,16 @@ static __device__ __forceinline__ int ggml_cuda_popc(ggml_cuda_thread_mask_t x) 
 template<typename T> static __device__ __forceinline__ int ggml_cuda_popc(T x) = delete; // Makes implicit type casts result in an error.
 
 static __device__ __forceinline__ int ggml_cuda_all(int predicate, ggml_cuda_thread_mask_t mask = GGML_CUDA_FULL_THREAD_MASK) {
-    return __all_sync(mask, predicate);
+    GGML_UNUSED(mask);
+    return GGML_CUDA_WARP_OP(__all_sync(mask, predicate), __all(predicate));
 }
 
 static __device__ __forceinline__ int ggml_cuda_any(int predicate, ggml_cuda_thread_mask_t mask = GGML_CUDA_FULL_THREAD_MASK) {
-    return __any_sync(mask, predicate);
+    GGML_UNUSED(mask);
+    return GGML_CUDA_WARP_OP(__any_sync(mask, predicate), __any(predicate));
 }
+
+#undef GGML_CUDA_WARP_OP
 
 [[noreturn]]
 static __device__ void no_device_code(
