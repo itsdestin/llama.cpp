@@ -184,6 +184,11 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     const ggml_tensor * K    = dst->src[1];
     const ggml_tensor * mask = dst->src[3];
 
+    // WHY (rdna35-max): native q8_0 K/V (PR #30792) is dense-only in the tile kernel, so q8_0 caches skip the sparse tile.
+    if (K->type == GGML_TYPE_Q8_0 || dst->src[2]->type == GGML_TYPE_Q8_0) {
+        return false;
+    }
+
     const int n_kv_max = ggml_get_op_params_i32(dst, 4);
     const int64_t n_kv = K->ne[1];
 
@@ -1022,8 +1027,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                 }
             }
         } else {
-            if (Q->ne[1] <= 2) {
-                return BEST_FATTN_KERNEL_VEC;
+            // Native-quantized K/V (both q8_0, or f16 K with q8_0 V) can go to the tile kernel, which
+            // dequantizes in-kernel; keep the upstream VEC path when GQA reuse does not apply.
+            // The raw readers require fast fp16 math, on pre-Volta NVIDIA the VEC kernel reads q8_0 natively.
+            const bool fast_fp16     = fast_fp16_available(cc);
+            const bool native_q8_0   = fast_fp16 && ggml_cuda_fattn_kv_native_q8_0(K, V, dst);
+            const bool native_v_q8_0 = fast_fp16 && ggml_cuda_fattn_kv_native_v_q8_0(K, V, dst);
+            if (!((native_q8_0 || native_v_q8_0) && gqa_opt_applies)) {
+                if (Q->ne[1] <= 2) {
+                    return BEST_FATTN_KERNEL_VEC;
+                }
             }
         }
     }
@@ -1046,7 +1059,13 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     bool need_f16_V = false;
 
     switch (kernel) {
-        case BEST_FATTN_KERNEL_TILE:
+        case BEST_FATTN_KERNEL_TILE: {
+            // The tile kernel dequantizes q8_0 K/V in-kernel, so no f16 scratch is needed then.
+            // The raw readers require fast fp16 math (see ggml_cuda_flash_attn_ext_tile_case).
+            const bool fast_fp16 = fast_fp16_available(ggml_cuda_info().devices[device].cc);
+            need_f16_K = !(fast_fp16 && ggml_cuda_fattn_kv_native_q8_0(K, V, dst));
+            need_f16_V = !(fast_fp16 && ggml_cuda_fattn_kv_native_v_q8_0(K, V, dst));
+        } break;
         case BEST_FATTN_KERNEL_MMA_F16:
             need_f16_K = true;
             need_f16_V = true;

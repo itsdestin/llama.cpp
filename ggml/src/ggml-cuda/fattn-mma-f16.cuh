@@ -2152,14 +2152,14 @@ static __global__ void flash_attn_ext_f16(
 
 bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2);
 
-template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool use_kv_rows, ggml_type type_K, ggml_type type_V>
+template <int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool use_kv_rows, ggml_type type_K, ggml_type type_V, bool bias_indexed = false>
 static fattn_kernel_t ggml_cuda_flash_attn_ext_mma_f16_get_kernel(const int id, const size_t nbytes_shared_total) {
 #if defined(GGML_USE_HIP)
     using fattn_kernel_ptr_t = const void *;
 #else
     using fattn_kernel_ptr_t = fattn_kernel_t;
 #endif // defined(GGML_USE_HIP)
-    fattn_kernel_t fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse, use_kv_rows, type_K, type_V>;
+    fattn_kernel_t fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, V_is_K_view, use_sparse, use_kv_rows, type_K, type_V, bias_indexed>;
     static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
     if (!shared_memory_limit_raised[id]) {
         CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
@@ -2222,13 +2222,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     if constexpr (DKQ == DV && (DKQ == 64 || DKQ == 128)) {
         if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
             GGML_ASSERT(logit_softcap == 0.0f);
-            fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, false, type_K, type_V, true>;
-
-            static bool shared_memory_limit_raised[GGML_CUDA_MAX_DEVICES] = {false};
-            if (!shared_memory_limit_raised[id]) {
-                CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<fattn_kernel_ptr_t>(fattn_kernel), cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-                shared_memory_limit_raised[id] = true;
-            }
+            fattn_kernel = ggml_cuda_flash_attn_ext_mma_f16_get_kernel<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, false, type_K, type_V, true>(id, nbytes_shared_total);
             launch_fattn<DV, ncols1, ncols2, T_K, T_V>
                 (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, nbatch_fa, true, true, true, false, warp_size_host, nstages == 2);
             return;
