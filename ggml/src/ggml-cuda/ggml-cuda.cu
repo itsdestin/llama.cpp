@@ -29,8 +29,7 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fusion.cuh"
-#include "ggml-cuda/moe-ffn-decode.cuh"
-#include "ggml-cuda/fused-region.cuh"
+#include "ggml-cuda/mall-prefetch.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -3110,7 +3109,6 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
-    ggml_cuda_region_check(cuda_ctx->device);  // a region kernel that gave up at its grid barrier must not pass silently
 
     GGML_UNUSED(backend);
 }
@@ -3457,6 +3455,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
+                    ggml_cuda_mall_prefetch_join(cuda_ctx);  // a side branch must rejoin before its capture ends
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -3505,6 +3504,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // WHY: inside a GGML_CUDA_GRAPH_OPT region the nodes run on several streams, and our fusions (elementwise chain,
                 // row norm, quantize, MoE/HC region kernels) assume one stream and could swallow the join node. One gate keeps
                 // upstream's behaviour there: no fusion of ours while a region is active.
+                if (!is_concurrent_event_active) {
+                    ggml_cuda_mall_prefetch_step(cuda_ctx, cgraph, i);
+                }
                 int nodes_to_skip = (ggml_cuda_fusion_disabled() || is_concurrent_event_active) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
@@ -3565,6 +3567,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
         }
 
+        ggml_cuda_mall_prefetch_join(cuda_ctx);
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
             ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
@@ -3640,7 +3643,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (graph->is_enabled() && !ggml_cuda_mall_prefetch_enabled(cuda_ctx)) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
@@ -5058,7 +5061,6 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);
         return nullptr;
     }
-    ggml_cuda_region_init(device);  // barrier words for the fused MoE FFN decode kernel (no allocation during graph capture)
 
     ggml_backend_t cuda_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cuda_guid(),

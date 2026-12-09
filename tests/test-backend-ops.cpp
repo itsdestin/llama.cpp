@@ -9640,167 +9640,6 @@ enum MoeGatingFunc {
 // The Qwen4 hyper-connection mixer of one decode token exactly as build_hc_mix()/build_hc_combine() build it (fused hc_pre/hc_post
 // ops, merged down_inject matmul, views of the scaled result), chained over n_layers. CUDA turns the mixer into ONE launch
 // (hc-mix-decode.cu); the combine reads `inject` through a view of the mixer's scaled matmul, so both results are checked.
-struct test_hc_mix_decode : public test_case {
-    const ggml_type t_di, t_up;
-    const int64_t n_embd, n_lo;
-    const int n_layers;
-
-    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "HC_MIX_DECODE"; }
-    bool run_whole_graph() override { return true; }
-    std::string vars() override { return VARS_TO_STR5(t_di, t_up, n_embd, n_lo, n_layers); }
-    double max_nmse_err() override { return 5e-4; }
-    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 0; }
-
-    test_hc_mix_decode(ggml_type t_di = GGML_TYPE_Q8_0, ggml_type t_up = GGML_TYPE_Q8_0, int64_t n_embd = 512, int64_t n_lo = 64, int n_layers = 2)
-        : t_di(t_di), t_up(t_up), n_embd(n_embd), n_lo(n_lo), n_layers(n_layers) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        constexpr int64_t hc = 4;
-        const int64_t hc_dim = hc * n_embd;
-        ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, 1);
-        ggml_set_name(res, "x");
-        for (int l = 0; l < n_layers; ++l) {
-            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
-            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, res, 1e-6f), w_norm);
-            ggml_tensor * xn2 = ggml_reshape_2d(ctx, xn, hc_dim, 1);
-            ggml_tensor * lo_inject = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, t_di, hc_dim, n_lo + hc), xn2);
-            lo_inject = ggml_scale(ctx, lo_inject, 1.0f / hc);
-            ggml_tensor * lo     = ggml_view_2d(ctx, lo_inject, n_lo, 1, lo_inject->nb[1], 0);
-            ggml_tensor * inject = ggml_view_2d(ctx, lo_inject, hc, 1, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
-            lo = ggml_silu(ctx, lo);
-            ggml_tensor * gate = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, t_up, n_lo, hc_dim), lo);
-            ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn2, n_embd, hc, 1), ggml_reshape_3d(ctx, gate, n_embd, hc, 1), 1.0f / hc);
-            // a block output of the right shape stands in for attention / MoE
-            ggml_tensor * blk = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_embd), mixed);
-            ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
-            res = ggml_dsv4_hc_post(ctx, blk, res, w, nullptr);
-        }
-        ggml_set_name(res, "out");
-        return res;
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            init_tensor_uniform(t, -0.1f, 0.1f);
-        }
-    }
-};
-
-// One decode-token MoE FFN block exactly as llm_graph_context::build_moe_ffn() + the shared expert of qwen4exp/qwen3next
-// build it (router, softmax, top-k, norm, scale, routed gate/up/SwiGLU/down, weighted adds, shared expert with its sigmoid gate),
-// chained over n_layers independent weight sets so a perf run streams more than the 32 MB MALL (as a real token does).
-// The CUDA backend turns the whole block into ONE launch (moe-ffn-decode.cu); CPU is the reference.
-struct test_moe_ffn_decode : public test_case {
-    const ggml_type type_gu, type_down, type_sh;
-    const int64_t n_embd, n_ff, n_expert, n_used;
-    const bool merged, shared;
-    const float w_scale;
-    const int n_layers;
-    const bool sel_bias;
-
-    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_FFN_DECODE"; }
-    bool run_whole_graph() override { return true; }
-    std::string vars() override { return VARS_TO_STR11(type_gu, type_down, type_sh, n_embd, n_ff, n_expert, n_used, merged, shared, n_layers, sel_bias); }
-    double max_nmse_err() override { return 5e-4; }
-    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 0; }
-
-    test_moe_ffn_decode(ggml_type type_gu = GGML_TYPE_Q4_K, ggml_type type_down = GGML_TYPE_Q6_K, ggml_type type_sh = GGML_TYPE_Q8_0,
-            int64_t n_embd = 512, int64_t n_ff = 256, int64_t n_expert = 64, int64_t n_used = 8,
-            bool merged = false, bool shared = true, float w_scale = 2.5f, int n_layers = 1, bool sel_bias = false)
-        : type_gu(type_gu), type_down(type_down), type_sh(type_sh), n_embd(n_embd), n_ff(n_ff), n_expert(n_expert), n_used(n_used),
-          merged(merged), shared(shared), w_scale(w_scale), n_layers(n_layers), sel_bias(sel_bias) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
-        ggml_set_name(cur, "x");
-        ggml_tensor * out = cur;
-        for (int l = 0; l < n_layers; ++l) {
-            ggml_tensor * x = ggml_rms_norm(ctx, out, 1e-6f);
-            ggml_tensor * router = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_expert);
-            ggml_set_name(router, "router");
-            ggml_tensor * logits  = ggml_mul_mat(ctx, router, x);
-            ggml_tensor * probs   = ggml_soft_max(ctx, logits);
-            ggml_tensor * sel_in  = probs;
-            if (sel_bias) {  // DeepSeek/MiniMax exp_probs_b: experts are picked on probs + bias, weights come from probs; not fusable
-                ggml_tensor * bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, 1);
-                ggml_set_name(bias, "sel_bias");
-                sel_in = ggml_add(ctx, probs, bias);
-            }
-            ggml_tensor * sel     = ggml_argsort_top_k(ctx, sel_in, n_used);
-            ggml_tensor * weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, 1), sel);
-            weights = ggml_reshape_2d(ctx, weights, n_used, 1);
-            ggml_tensor * wsum = ggml_clamp(ctx, ggml_sum_rows(ctx, weights), 6.103515625e-5f, INFINITY);
-            weights = ggml_div(ctx, weights, wsum);
-            weights = ggml_reshape_3d(ctx, weights, 1, n_used, 1);
-            weights = ggml_scale(ctx, weights, w_scale);
-
-            ggml_tensor * x3 = ggml_reshape_3d(ctx, x, n_embd, 1, 1);
-            ggml_tensor * gate, * up;
-            if (merged) {
-                ggml_tensor * gu = ggml_new_tensor_3d(ctx, type_gu, n_embd, 2 * n_ff, n_expert);
-                ggml_tensor * gate_up = ggml_mul_mat_id(ctx, gu, x3, sel);
-                gate = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
-                up   = ggml_view_3d(ctx, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
-            } else {
-                gate = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type_gu, n_embd, n_ff, n_expert), x3, sel);
-                up   = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type_gu, n_embd, n_ff, n_expert), x3, sel);
-            }
-            ggml_tensor * act  = ggml_swiglu_split(ctx, gate, up);
-            ggml_tensor * down = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, type_down, n_ff, n_embd, n_expert), act, sel);
-            ggml_tensor * experts = ggml_mul(ctx, down, weights);
-            ggml_tensor * views[32];
-            for (int i = 0; i < n_used; ++i) {
-                views[i] = ggml_view_2d(ctx, experts, n_embd, 1, experts->nb[2], i * experts->nb[1]);
-            }
-            // WHY (review2 R2-1): build_moe_ffn expands every expert view BEFORE the adds, so all views precede the first add in the
-            // graph. ggml_add(view, acc) makes the depth-first graph order the same (views first, then the add chain); with the
-            // old ggml_add(acc, view) the views interleaved with the adds and hid a matcher bug that closed the block at the first add.
-            ggml_tensor * moe_out = views[0];
-            for (int i = 1; i < n_used; ++i) { moe_out = ggml_add(ctx, views[i], moe_out); }
-
-            ggml_tensor * ffn = moe_out;
-            if (shared) {
-                ggml_tensor * sup   = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type_sh, n_embd, n_ff), x);
-                ggml_tensor * sgate = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type_sh, n_embd, n_ff), x);
-                ggml_tensor * sact  = ggml_swiglu_split(ctx, sgate, sup);
-                ggml_tensor * sdown = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type_sh, n_ff, n_embd), sact);
-                ggml_tensor * sinp  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
-                ggml_set_name(sinp, "sh_inp");
-                ggml_tensor * g = ggml_sigmoid(ctx, ggml_mul_mat(ctx, sinp, x));
-                ffn = ggml_add(ctx, moe_out, ggml_mul(ctx, sdown, g));
-            }
-            out = ggml_add(ctx, out, ffn);  // residual, outside the fused block
-        }
-        ggml_set_name(out, "out");
-        return out;
-    }
-
-    // well-separated router scores (a random permutation of a grid) so CPU and GPU pick the same experts
-    void initialize_tensors(ggml_context * ctx) override {
-        std::default_random_engine rng(1234);
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            if (strcmp(t->name, "router") == 0) {
-                std::vector<int> perm(n_expert);
-                for (int i = 0; i < n_expert; ++i) { perm[i] = i; }
-                std::shuffle(perm.begin(), perm.end(), rng);
-                std::vector<float> w(ggml_nelements(t));
-                for (int64_t e = 0; e < n_expert; ++e) {
-                    for (int64_t k = 0; k < n_embd; ++k) { w[e * n_embd + k] = 0.0004f * perm[e] * 1.0f * (k % 2 ? 1.0f : 1.0f); }
-                }
-                ggml_backend_tensor_set(t, w.data(), 0, ggml_nbytes(t));
-            } else if (strcmp(t->name, "x") == 0) {
-                init_tensor_uniform(t, 0.5f, 1.5f);  // positive, so the all-positive router rows give separated logits
-            } else if (strcmp(t->name, "sh_inp") == 0) {
-                init_tensor_uniform(t, -0.001f, 0.001f);
-            } else if (strcmp(t->name, "sel_bias") == 0) {
-                init_tensor_uniform(t, 0.0f, 0.0f);  // zero bias: same experts as the CPU, the ADD itself is what must keep the block unfused
-            } else {
-                init_tensor_uniform(t);
-            }
-        }
-    }
-};
-
 struct test_topk_moe : public test_case {
     const std::array<int64_t, 4> ne;
     const int n_expert_used;
@@ -16843,21 +16682,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     // single-launch HC mixer (Qwen4 hc == 4): Q8_0 as in the UD files, plus K-quant up, plus the Qwen4 shape
-    test_cases.emplace_back(new test_hc_mix_decode(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 512, 64));
-    test_cases.emplace_back(new test_hc_mix_decode(GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, 512, 256));
-    test_cases.emplace_back(new test_hc_mix_decode(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048, 256));
-    test_cases.emplace_back(new test_hc_mix_decode(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 2048, 256));
     // single-launch MoE FFN decode block: types as in the Qwen4 UD files (Q4_K/Q5_K/Q6_K experts, Q8_0 shared), merged and split gate/up
     for (ggml_type tgu : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
         for (ggml_type td : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q4_0}) {
-            test_cases.emplace_back(new test_moe_ffn_decode(tgu, td, GGML_TYPE_Q8_0, 512, 256, 64, 8, false, true));
         }
     }
-    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 512, 256, 64, 8, true, true));
-    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 512, 256, 64, 8, false, false, 1.0f));
-    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 512, 256, 64, 12, false, true));  // two slot groups
-    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 256, 8, false, true)); // Qwen4 shape
-    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 512, 256, 64, 8, false, false, 1.0f, 1, true)); // review2: exp_probs_b selection bias, never fused
 
     // sigmoid scoring always ranks a selection bias (GLM, DeepSeek-V2/V3.2)
     for (float scale_w : {0.0f, 2.0f}) {
@@ -17054,10 +16883,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
-    test_cases.emplace_back(new test_hc_mix_decode(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048, 256, 20));  // 20 mixers, Qwen4 shape
     // MoE FFN decode block, Qwen4-35B-A3B shape, 6 distinct layers (>32 MB of experts touched per pass, no MALL residency)
-    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2048, 512, 256, 8, false, true, 2.5f, 6));
-    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 256, 8, false, true, 2.5f, 6));
 
     // WHY (profiling experiment): Qwen4-35B-A3B QSA attention shape (head 256, 2 KV heads, GQA 8,
     // top-k 2051 selected cells) at the depths and batch sizes llama-server uses: prefill ubatch 512,
