@@ -3995,7 +3995,7 @@ struct test_ew_chain : public test_case {
         t = ggml_mul(ctx, t, g);                         // broadcast second operand
         t = ggml_sub(ctx, r, t);                         // the chain enters through src[1]
         t = ggml_clamp(ctx, t, 0.5f, 2.0f);
-        t = ggml_div(ctx, w, ggml_mul(ctx, t, w));       // x / (x*w)
+        t = ggml_div(ctx, ggml_mul(ctx, t, w), w);       // (x*w) / w: the divisor broadcasts (a first operand must be the larger one)
         t = ggml_sqrt(ctx, ggml_sqr(ctx, ggml_add(ctx, ggml_exp(ctx, t), ggml_sigmoid(ctx, a))));
         ggml_set_name(t, "out");
         return t;
