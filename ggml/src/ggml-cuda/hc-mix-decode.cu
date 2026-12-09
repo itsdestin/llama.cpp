@@ -203,7 +203,6 @@ int ggml_cuda_match_hc_mix_decode(const ggml_cgraph * g, int i, int cc, ggml_cud
 }
 
 int ggml_cuda_try_fuse_hc_mix_decode(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
-    if (ctx->region) { return 0; }  // WHY (review2 R2-2): see ggml_cuda_try_fuse_moe_ffn_decode
     ggml_cuda_hc_mix_decode_args a;
     const int hi = ggml_cuda_match_hc_mix_decode(cgraph, i, ggml_cuda_info().devices[ctx->device].cc, &a);
     if (hi < 0) { return 0; }

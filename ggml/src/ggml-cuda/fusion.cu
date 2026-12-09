@@ -2391,11 +2391,9 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 // Every MMVQ matmul is preceded by a quantize_q8_1 launch. When the activations come out of an elementwise chain
 // that has no other reader, one kernel can do the chain and write the q8_1 directly. Default: AMD only, GGML_CUDA_QUANT_FUSION=0/1 overrides.
 
-static bool ggml_cuda_quant_fusion_enabled(ggml_backend_cuda_context * cuda_ctx, const int cc) {
+static bool ggml_cuda_quant_fusion_enabled(const int cc) {
     static const char * env = getenv("GGML_CUDA_QUANT_FUSION");
-    // WHY: inside a GGML_CUDA_GRAPH_OPT region the nodes are spread over streams and these fusions would run them on one
-    // (the norm epilogue checks its nodes' streams itself: ggml_cuda_fuse_region)
-    return (env ? atoi(env) != 0 : GGML_CUDA_CC_IS_RDNA3_5(cc)) && !cuda_ctx->region; // WHY (review F5a): only RDNA3.5 was ever run
+    return env ? atoi(env) != 0 : GGML_CUDA_CC_IS_RDNA3_5(cc); // WHY (review F5a): only RDNA3.5 was ever run
 }
 
 // the next node after i that launches a kernel, or -1
@@ -2432,7 +2430,7 @@ static void ggml_cuda_mmvq_with_q8_1(ggml_backend_cuda_context & ctx, ggml_tenso
 // allocation lives inside this one call (the VMM pool wants its frees in LIFO order).
 static int ggml_cuda_try_fuse_mmvq_shared_quantize(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
-    if (!ggml_cuda_quant_fusion_enabled(cuda_ctx, cc)) {
+    if (!ggml_cuda_quant_fusion_enabled(cc)) {
         return 0;
     }
     ggml_tensor * first = cgraph->nodes[i];
@@ -2490,45 +2488,6 @@ static int ggml_cuda_ew_arity(const ggml_tensor * n) {
             return 0;
     }
 }
-
-// t read at the coordinates of an output of shape ne; false if it cannot be addressed that way
-// ---- fork/join regions (GGML_CUDA_GRAPH_OPT) ----
-// Inside a stream-split region a fusion may take nodes of one stream only (consecutive nodes of a stream are consecutive in the
-// graph, and everything before them was already issued), or end at the join node: it then joins the streams first
-// (region->join) and runs on the main stream.
-
-// -1: the nodes may not be fused here, 0: fuse, 1: fuse after region->join()
-static int ggml_cuda_fuse_region(const ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int * idx, const int n) {
-    const ggml_cuda_region_view * r = cuda_ctx->region;
-    if (!r) {
-        return 0;
-    }
-    if (idx[n - 1] == r->join_idx) {
-        return 1;
-    }
-    const auto stream_of = [&](const int j) {
-        const auto it = r->streams->find(cgraph->nodes[j]);
-        return it == r->streams->end() ? 0 : it->second;
-    };
-    for (int k = 1; k < n; ++k) {
-        if (stream_of(idx[k]) != stream_of(idx[0])) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-// lets a matcher see the join node of the active region (the graph loop hides it from fusions); restores the node count on exit
-struct ggml_cuda_join_horizon {
-    ggml_cgraph * cgraph;
-    const int     saved;
-    ggml_cuda_join_horizon(const ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * g, const int i) : cgraph(g), saved(g->n_nodes) {
-        if (cuda_ctx->region && cuda_ctx->region->join_idx > i) {
-            cgraph->n_nodes = cuda_ctx->region->join_idx + 1;
-        }
-    }
-    ~ggml_cuda_join_horizon() { cgraph->n_nodes = saved; }
-};
 
 // the program of the nodes idx[0..n) (n > lead); false if some tensor of it cannot be read or written at the output coordinates.
 // lead: 0 a plain chain, 1 the nodes start with a row norm, 2 with MUL(x, w) and a row norm (the w of l2_clip)
@@ -2674,7 +2633,6 @@ static int ggml_cuda_ew_extend(const ggml_cgraph * cgraph, int * idx, ggml_op * 
 }
 
 static int ggml_cuda_try_fuse_ew_chain(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    const ggml_cuda_join_horizon horizon(cuda_ctx, cgraph, i);
     int     idx[GGML_CUDA_EW_MAX_STEPS] = { i };
     ggml_op ops[GGML_CUDA_EW_MAX_STEPS] = { cgraph->nodes[i]->op };
     if (!ggml_cuda_ew_arity(cgraph->nodes[i])) {
@@ -2683,11 +2641,7 @@ static int ggml_cuda_try_fuse_ew_chain(ggml_backend_cuda_context * cuda_ctx, ggm
     // the longest prefix whose intermediates have no reader outside it
     for (int n = ggml_cuda_ew_extend(cgraph, idx, ops, 1, 0); n >= 2; --n) {
         ggml_cuda_ew_program p;
-        const int mode = ggml_cuda_fuse_region(cuda_ctx, cgraph, idx, n);
-        if (mode >= 0 && ggml_can_fuse_subgraph_ext(cgraph, idx, n, ops, &idx[n - 1], 1) && ggml_cuda_ew_build(cgraph, idx, n, 0, p)) {
-            if (mode == 1) {
-                (*cuda_ctx->region->join)();
-            }
+        if (ggml_can_fuse_subgraph_ext(cgraph, idx, n, ops, &idx[n - 1], 1) && ggml_cuda_ew_build(cgraph, idx, n, 0, p)) {
             ggml_cuda_op_ew_chain(*cuda_ctx, p);
             return idx[n - 1] - i;
         }
@@ -2700,7 +2654,6 @@ static int ggml_cuda_try_fuse_ew_chain(ggml_backend_cuda_context * cuda_ctx, ggm
 // MMVQ matmul (through reshapes) the kernel writes the q8_1 that matmul reads instead of a launch of quantize_q8_1, and the
 // f32 result too if anything else reads it.
 static int ggml_cuda_try_fuse_row_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    const ggml_cuda_join_horizon horizon(cuda_ctx, cgraph, i);
     const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
     int     idx[GGML_CUDA_EW_MAX_STEPS + 3];
     ggml_op ops[GGML_CUDA_EW_MAX_STEPS + 3];
@@ -2720,14 +2673,9 @@ static int ggml_cuda_try_fuse_row_norm(ggml_backend_cuda_context * cuda_ctx, ggm
 
     for (int n = n_all; n > lead; --n) {
         const ggml_tensor * out = cgraph->nodes[idx[n - 1]];
-        const int mode = ggml_cuda_fuse_region(cuda_ctx, cgraph, idx, n);
-        if (mode < 0) {
-            continue;
-        }
-
         // the q8_1 of the result for the matmul after it: MUL_MAT(w, [RESHAPE...](out))
         const int m = ggml_cuda_next_real_node(cgraph, idx[n - 1]);
-        if (ggml_cuda_quant_fusion_enabled(cuda_ctx, cc) && m >= 0 && cgraph->nodes[m]->op == GGML_OP_MUL_MAT && out->type == GGML_TYPE_F32) {
+        if (ggml_cuda_quant_fusion_enabled(cc) && m >= 0 && cgraph->nodes[m]->op == GGML_OP_MUL_MAT && out->type == GGML_TYPE_F32) {
             ggml_tensor * mm   = cgraph->nodes[m];
             const ggml_tensor * src1 = mm->src[1];
             int     qidx[GGML_CUDA_EW_MAX_STEPS + 6];
@@ -2750,9 +2698,7 @@ static int ggml_cuda_try_fuse_row_norm(ggml_backend_cuda_context * cuda_ctx, ggm
             qops[nq++] = GGML_OP_MUL_MAT;
 
             const int64_t ncols = out->ne[0];
-            const int chain_mm[2] = { idx[0], m };
-            const int qmode = ggml_cuda_fuse_region(cuda_ctx, cgraph, chain_mm, 2);
-            if (ok && qmode >= 0 && src1->ne[0] == ncols*out->ne[1] && src1->ne[1] == out->ne[2]*out->ne[3] && src1->data == out->data &&
+            if (ok && src1->ne[0] == ncols*out->ne[1] && src1->ne[1] == out->ne[2]*out->ne[3] && src1->data == out->data &&
                     ggml_is_contiguous(out) && ncols % QK8_1 == 0 && ggml_cuda_mmvq_reads_plain_q8_1(mm, cc)) {
                 // out is only written if something besides the matmul reads it
                 const int outs_w[2] = { idx[n - 1], m };
@@ -2761,9 +2707,6 @@ static int ggml_cuda_try_fuse_row_norm(ggml_backend_cuda_context * cuda_ctx, ggm
                 p.write_dst = write;
                 if ((!write || ggml_can_fuse_subgraph_ext(cgraph, qidx, nq, qops, outs_w, 2)) && ggml_cuda_ew_build(cgraph, idx, n, lead, p)) {
                     const int64_t n_pad = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
-                    if (qmode == 1) {
-                        (*cuda_ctx->region->join)();
-                    }
                     ggml_cuda_pool_alloc<char> q8_1(cuda_ctx->pool(), src1->ne[1] * n_pad / QK8_1 * sizeof(block_q8_1));
                     p.q8       = q8_1.get();
                     p.q8_n_pad = n_pad;
@@ -2776,9 +2719,6 @@ static int ggml_cuda_try_fuse_row_norm(ggml_backend_cuda_context * cuda_ctx, ggm
 
         ggml_cuda_ew_program p;
         if (ggml_can_fuse_subgraph_ext(cgraph, idx, n, ops, &idx[n - 1], 1) && ggml_cuda_ew_build(cgraph, idx, n, lead, p)) {
-            if (mode == 1) {
-                (*cuda_ctx->region->join)();
-            }
             ggml_cuda_op_ew_norm(*cuda_ctx, p);
             return idx[n - 1] - i;
         }
@@ -2829,7 +2769,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
-    if (node->op == GGML_OP_MUL_MAT_ID && !cuda_ctx->region &&
+    if (node->op == GGML_OP_MUL_MAT_ID &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
         const int outputs[] = { i + 2, i + 5 };

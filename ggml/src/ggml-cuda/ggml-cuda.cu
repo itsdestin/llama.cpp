@@ -95,7 +95,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -3390,19 +3389,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
     };
 
-    // the main stream waits for the forked ones and the region ends; a fusion that ends at the join node calls it before it launches
-    const std::function<void()> join_region = [&]() {
-        cuda_ctx->curr_stream_no = 0;
-        for (int i = 1; i <= concurrent_event->n_streams; ++i) {
-            // Wait on join events of forked streams in the main stream
-            CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[i - 1], cuda_ctx->stream(cuda_ctx->device, i)));
-            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), concurrent_event->join_events[i - 1]));
-        }
-
-        is_concurrent_event_active = false;
-        concurrent_event           = nullptr;
-    };
-
     while (!graph_evaluated_or_captured) {
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
@@ -3471,16 +3457,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
-            // Node -> index in the final (post-restore) execution order. Used to cap the op-fusion
-            // horizon at a concurrent region's join node (see the try_fuse call below).
-            std::unordered_map<const ggml_tensor *, int> exec_node_idx;
-            if (should_launch_concurrent_events) {
-                exec_node_idx.reserve(cgraph->n_nodes);
-                for (int j = 0; j < cgraph->n_nodes; ++j) {
-                    exec_node_idx[cgraph->nodes[j]] = j;
-                }
-            }
-
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3496,13 +3472,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_ASSERT(concurrent_event);
 
                     if (node == concurrent_event->join_node) {
-                        join_region();
+                        cuda_ctx->curr_stream_no = 0;
+                        for (int i = 1; i <= concurrent_event->n_streams; ++i) {
+                            // Wait on join events of forked streams in the main stream
+                            CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[i - 1],
+                                                       cuda_ctx->stream(cuda_ctx->device, i)));
+                            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), concurrent_event->join_events[i - 1]));
+                        }
+
+                        is_concurrent_event_active = false;
+                        concurrent_event           = nullptr;
                     } else {
-                        // region nodes not mapped to a concurrent stream run on the main stream:
-                        // this keeps the routed branch on the main stream while only the shared
-                        // expert forks off (the vLLM shared-expert model)
-                        auto it = concurrent_event->stream_mapping.find(node);
-                        cuda_ctx->curr_stream_no = it != concurrent_event->stream_mapping.end() ? it->second : 0;
+                        GGML_ASSERT (concurrent_event->stream_mapping.find(node) != concurrent_event->stream_mapping.end());
+                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 } else if (i - prev_i > 1) {
@@ -3511,8 +3493,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(prev_node);
 
                     if (is_concurrent_event_active) {
-                        auto it = concurrent_event->stream_mapping.find(node);
-                        cuda_ctx->curr_stream_no = it != concurrent_event->stream_mapping.end() ? it->second : 0;
+                        cuda_ctx->curr_stream_no = concurrent_event->stream_mapping[node];
                         GGML_LOG_DEBUG("Setting stream no to %d for node %s\n", cuda_ctx->curr_stream_no, node->name);
                     }
                 }
@@ -3527,46 +3508,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                // Op-fusion must not cross a concurrent region's join node. An add-family fusion
-                // (mul_mat+bias or multi-add) could otherwise absorb the join =
-                // ggml_add(ffn_moe_out, ffn_shexp) as a fused-in successor of an earlier op; the
-                // executor would then advance i past the join, the join handler above would never
-                // run, the forked aux stream would be left unjoined, and cudaStreamEndCapture would
-                // abort with "capturing stream has unjoined work".
-                //
-                // While a region is active, cap the fusion horizon at the join node's index by
-                // temporarily lowering cgraph->n_nodes: ggml_can_fuse's only use of n_nodes is a
-                // bounds check, so any candidate fusion reaching index >= join is rejected and the
-                // join stays standalone. use_counts are independent of n_nodes, so fusions that stay
-                // inside the region are unaffected. This is robust to new fusion patterns because
-                // they all gate on ggml_can_fuse.
-                int join_idx = -1;
-                if (is_concurrent_event_active) {
-                    auto it = exec_node_idx.find(concurrent_event->join_node);
-                    if (it != exec_node_idx.end()) {
-                        join_idx = it->second;
-                    }
-                }
-
-                const int saved_n_nodes = cgraph->n_nodes;
-                if (join_idx > i) {
-                    cgraph->n_nodes = join_idx;
-                }
-                ggml_cuda_region_view region;
-                if (is_concurrent_event_active) {
-                    region = { &concurrent_event->stream_mapping, join_idx, &join_region };
-                }
-                cuda_ctx->region = is_concurrent_event_active ? &region : nullptr;
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
-                cgraph->n_nodes = saved_n_nodes;
-
-                // Safety net: the cap above should make this impossible, but if a future fusion
-                // pattern ever bypasses ggml_can_fuse's bounds check and still crosses the join,
-                // fail loudly here instead of with a cryptic capture-time "unjoined work" abort.
-                cuda_ctx->region = nullptr;
-                // a fusion may end at the join node, but then it has run the join (join_region) before it launched
-                GGML_ASSERT(!(is_concurrent_event_active && join_idx > i && join_idx <= i + nodes_to_skip) &&
-                            "op-fusion crossed a concurrent-region join node");
+                // WHY: inside a GGML_CUDA_GRAPH_OPT region the nodes run on several streams, and our fusions (elementwise chain,
+                // row norm, quantize, MoE/HC region kernels) assume one stream and could swallow the join node. One gate keeps
+                // upstream's behaviour there: no fusion of ours while a region is active.
+                int nodes_to_skip = (ggml_cuda_fusion_disabled() || is_concurrent_event_active) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
@@ -3794,12 +3739,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     GGML_UNUSED(cgraph);
 #endif
 
-    // WHY (rdna35-max, idea from AMD-Ecosystem fork discussions #26380: graph optimization on by default for RDNA3.5, their
-    // "#56"): the multi-stream graph reordering is opt-in upstream; on RDNA3.5 it is on unless GGML_CUDA_GRAPH_OPT=0.
-    // Other GPUs keep the upstream default (off unless =1). Ablate with GGML_CUDA_GRAPH_OPT=0.
-    static const char * graph_opt_env = getenv("GGML_CUDA_GRAPH_OPT");
-    const bool enable_graph_optimization = graph_opt_env != nullptr ? atoi(graph_opt_env) == 1 :
-        GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc);
+    static bool enable_graph_optimization = [] {
+        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
+        return env != nullptr && atoi(env) == 1;
+    }();
 
     if (!enable_graph_optimization) {
         return;
@@ -4008,144 +3951,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
     }
 
-    // MoE shared-expert overlap: run the shared expert on a separate stream, overlapped with the
-    // routed experts. fork = the FFN-input norm feeding both branches, join = ggml_add(ffn_moe_out,
-    // ffn_shexp*). Operands are matched by the names set via cb() in the model graph. Decode only
-    // (gated below): prefill is compute-bound and gains nothing from the overlap.
-    const auto reach_backward = [](const ggml_tensor * start) {
-        std::unordered_set<const ggml_tensor *> seen;
-        std::vector<const ggml_tensor *> stack = { start };
-        while (!stack.empty()) {
-            const ggml_tensor * t = stack.back();
-            stack.pop_back();
-            if (!t || seen.count(t)) {
-                continue;
-            }
-            seen.insert(t);
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                if (t->src[s]) {
-                    stack.push_back(t->src[s]);
-                }
-            }
-        }
-        return seen;
-    };
-
-    // WHY: blocks the fused MoE FFN region owns need no second stream; this path now only serves MoE models the region does not
-    // match. GGML_CUDA_SHEXP_STREAM=0 turns it off for the A/B that decides whether it is worth its ~330 lines.
-    static const char * shexp_stream_env = getenv("GGML_CUDA_SHEXP_STREAM");
-    const bool shexp_stream = shexp_stream_env == nullptr || atoi(shexp_stream_env) != 0;
-
-    for (int join_idx = 0; shexp_stream && join_idx < cgraph->n_nodes; ++join_idx) {
-        ggml_tensor * join_node = cgraph->nodes[join_idx];
-        if (join_node->op != GGML_OP_ADD) {
-            continue;
-        }
-
-        // Only overlap during decode (single token). Overlapping the shared expert only helps when
-        // the routed branch leaves the GPU underutilized for it to run alongside; that is the case in
-        // decode (batch 1, latency/occupancy-bound) but not in prefill, where the routed matmuls are
-        // large and already saturate the GPU, so the overlap adds contention without a speedup.
-        if (ggml_nrows(join_node) > 1) {
-            continue;
-        }
-
-        ggml_tensor * routed_out = nullptr;
-        ggml_tensor * shexp_out  = nullptr;
-        for (int s = 0; s < 2; ++s) {
-            ggml_tensor * x = join_node->src[s];
-            ggml_tensor * y = join_node->src[1 - s];
-            if (x && y && strstr(x->name, "ffn_moe_out") && strstr(y->name, "ffn_shexp")) {
-                routed_out = x;
-                shexp_out  = y;
-            }
-        }
-        if (!routed_out || !shexp_out) {
-            continue;
-        }
-
-        const std::unordered_set<const ggml_tensor *> reach_routed = reach_backward(routed_out);
-        const std::unordered_set<const ggml_tensor *> reach_shexp  = reach_backward(shexp_out);
-
-        // fork = highest-index node reachable from both branches (the ffn_norm output)
-        int fork_idx = -1;
-        for (const ggml_tensor * t : reach_routed) {
-            if (!reach_shexp.count(t)) {
-                continue;
-            }
-            auto it = node_indices.find(t);
-            if (it != node_indices.end() && it->second < join_idx && it->second > fork_idx) {
-                fork_idx = it->second;
-            }
-        }
-        if (fork_idx < 0) {
-            continue;
-        }
-
-        // WHY: the fused MoE FFN decode kernel (moe-ffn-decode.cu) runs router, routed AND shared experts in one launch,
-        // so the shared-expert second stream is unnecessary for such a block (and would stop the fusion from firing).
-        bool owned_by_fused_block = false;
-        for (int r = fork_idx + 1; r < join_idx && !owned_by_fused_block; ++r) {
-            owned_by_fused_block = cgraph->nodes[r]->op == GGML_OP_MUL_MAT &&
-                ggml_cuda_match_moe_ffn_decode(cgraph, r, ggml_cuda_info().devices[cuda_ctx->device].cc, nullptr) == join_idx;
-        }
-        if (owned_by_fused_block) {
-            continue;
-        }
-
-        bool overlaps = false;
-        for (const auto & [start, end] : concurrent_node_ranges) {
-            if (!(join_idx < start || fork_idx > end)) {
-                overlaps = true;
-            }
-        }
-        if (overlaps) {
-            continue;
-        }
-
-        // partition the region (fork_idx, join_idx): shared-expert nodes -> stream 2, routed -> 1
-        std::vector<std::vector<const ggml_tensor *>> nodes_per_branch(2);
-        for (int i = fork_idx + 1; i < join_idx; ++i) {
-            const ggml_tensor * n = cgraph->nodes[i];
-            const int branch = reach_shexp.count(n) ? 1 : 0;
-            nodes_per_branch[branch].push_back(n);
-        }
-        if (nodes_per_branch[0].empty() || nodes_per_branch[1].empty()) {
-            continue;
-        }
-
-        // vLLM shared-expert model: the routed experts stay on the main stream and only the shared
-        // expert forks onto a single aux stream, joined at the add. Keeping the large routed branch
-        // on the main stream avoids migrating it and needs only one fork/join.
-        ggml_cuda_concurrent_event concurrent_event(1);
-        concurrent_event.join_node = join_node;
-        for (const ggml_tensor * n : nodes_per_branch[1]) {
-            concurrent_event.stream_mapping[n] = 1;
-        }
-
-        const ggml_tensor * fork_node = cgraph->nodes[fork_idx];
-        concurrent_event.original_order.reserve(join_idx - fork_idx - 1);
-        for (int i = fork_idx + 1; i < join_idx; ++i) {
-            concurrent_event.original_order.push_back(cgraph->nodes[i]);
-        }
-
-        std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> & concurrent_events = cuda_ctx->stream_context().concurrent_events;
-        if (concurrent_events.find(fork_node) != concurrent_events.end()) {
-            continue;
-        }
-        concurrent_events.emplace(fork_node, std::move(concurrent_event));
-        // WHY (review F3): stream 1 reads the fork output while stream 0 runs the routed nodes; keep it alive to the join
-        // instead of relying on the model building the routed experts first.
-        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(fork_node), join_node);
-        GGML_LOG_DEBUG("Adding shared-expert stream at node %s %p\n", fork_node->name, fork_node);
-        concurrent_node_ranges.emplace_back(fork_idx, join_idx);
-
-        // the shared-expert nodes get a dedicated buffer (below), so the graph order is left intact
-        // and no interleaving is needed to keep the branch non-overlapping
-        concurrent_groups.push_back(nodes_per_branch[1]);
-    }
-
-    // Place every concurrent branch (attention QKV and MoE shared-expert) in a dedicated buffer so
+    // Place every concurrent branch (attention QKV) in a dedicated buffer so
     // its nodes never share an address with each other or with tensors read across the region (which
     // ggml-alloc could otherwise recycle, corrupting concurrent reads). Layers run sequentially, so
     // one buffer sized to the largest region is reused across all of them; within a region each node

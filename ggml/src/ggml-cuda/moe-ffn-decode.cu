@@ -424,8 +424,7 @@ static bool mfd_try_region(const ggml_cgraph * g, const std::unordered_map<const
 }
 
 // Pure matcher: index of the block's last node (the join ADD) for a router matmul at node i, or -1.
-// Used by graph_optimize too (to keep the shared-expert second stream away from a block this kernel owns) and
-// before buffers are allocated, so it must not depend on tensor->data being assigned.
+// Runs before buffers are allocated, so it must not depend on tensor->data being assigned.
 int ggml_cuda_match_moe_ffn_decode(const ggml_cgraph * cgraph, int i, int cc, ggml_cuda_moe_ffn_decode_args * out) {
     // WHY: OFF unless =1. The grid barrier hung the GPU once (r3-barrier.md); a region kernel must never run unless asked for.
     static const bool enabled = [] { const char * e = getenv("GGML_CUDA_MOE_FFN_DECODE"); return e && atoi(e) != 0; }();
@@ -459,9 +458,6 @@ int ggml_cuda_match_moe_ffn_decode(const ggml_cgraph * cgraph, int i, int cc, gg
 }
 
 int ggml_cuda_try_fuse_moe_ffn_decode(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
-    // WHY (review2 R2-2): the grid barrier words are shared per device and the grid assumes it is the only spinning kernel; two
-    // region kernels on different streams would corrupt the count and could each hold half the CUs (deadlock)
-    if (ctx->region) { return 0; }
     ggml_cuda_moe_ffn_decode_args a;
     const int hi = ggml_cuda_match_moe_ffn_decode(cgraph, i, ggml_cuda_info().devices[ctx->device].cc, &a);
     if (hi < 0) { return 0; }
