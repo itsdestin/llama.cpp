@@ -10,7 +10,6 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "fwht.cuh"
-#include "quantize-fused.cuh"
 #include "quantize.cuh"
 #include "hc-mix-decode.cuh"
 #include "moe-ffn-decode.cuh"
@@ -2384,7 +2383,7 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 }
 
 // MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (deepseek4, glm5-next)
-// ---- producers that write q8_1 for the MMVQ that reads them (quantize-fused.cu) ----
+// ---- producers that write q8_1 for the MMVQ that reads them (norm epilogue q8_1 store, norm.cu) ----
 // Every MMVQ matmul is preceded by a quantize_q8_1 launch. When the activations come out of an elementwise chain
 // that has no other reader, one kernel can do the chain and write the q8_1 directly. Default: AMD only, GGML_CUDA_QUANT_FUSION=0/1 overrides.
 
@@ -2392,7 +2391,7 @@ static bool ggml_cuda_quant_fusion_enabled(ggml_backend_cuda_context * cuda_ctx,
     static const char * env = getenv("GGML_CUDA_QUANT_FUSION");
     // WHY: inside a GGML_CUDA_GRAPH_OPT region the nodes are spread over streams and these fusions would run them on one
     // (the norm epilogue checks its nodes' streams itself: ggml_cuda_fuse_region)
-    return (env ? atoi(env) != 0 : GGML_CUDA_CC_IS_AMD(cc)) && !cuda_ctx->region;
+    return (env ? atoi(env) != 0 : GGML_CUDA_CC_IS_RDNA3_5(cc)) && !cuda_ctx->region; // WHY (review F5a): only RDNA3.5 was ever run
 }
 
 // the next node after i that launches a kernel, or -1
@@ -2422,48 +2421,6 @@ static bool ggml_cuda_mmvq_reads_plain_q8_1(const ggml_tensor * mm, const int cc
 
 static void ggml_cuda_mmvq_with_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * mm, const void * q8_1) {
     ggml_cuda_mul_mat_vec_q(ctx, mm->src[0], mm->src[1], nullptr, mm, nullptr, q8_1);
-}
-
-// MUL_MAT(w, SILU(view of SCALE(x))): the scale result is also read elsewhere (the hyper-connection inject weights are the other rows of x)
-// so the kernel writes it, and the q8_1 of the silu replaces the SILU and quantize launches.
-static int ggml_cuda_try_fuse_scale_silu_mmvq(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
-    if (!ggml_cuda_quant_fusion_enabled(cuda_ctx, cc)) {
-        return 0;
-    }
-    ggml_tensor * scale = cgraph->nodes[i];
-    const int j = ggml_cuda_next_real_node(cgraph, i);
-    const int k = j < 0 ? -1 : ggml_cuda_next_real_node(cgraph, j);
-    if (k < 0 || cgraph->nodes[j]->op != GGML_OP_UNARY || ggml_get_unary_op(cgraph->nodes[j]) != GGML_UNARY_OP_SILU ||
-            cgraph->nodes[k]->op != GGML_OP_MUL_MAT) {
-        return 0;
-    }
-    ggml_tensor * silu = cgraph->nodes[j];
-    ggml_tensor * mm   = cgraph->nodes[k];
-    const ggml_tensor * lo = silu->src[0];
-
-    // the silu reads the first n_lo values of each scaled row
-    if (mm->src[1] != silu || (lo != scale && (lo->view_src != scale || lo->data != scale->data)) ||
-            scale->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 || scale->nb[0] != sizeof(float) ||
-            ggml_get_op_params_f32(scale, 1) != 0.0f || lo->nb[1] != scale->nb[1] || lo->ne[1] != scale->ne[1] ||
-            scale->src[0]->type != GGML_TYPE_F32 || scale->src[0]->nb[0] != sizeof(float) || !ggml_are_same_shape(scale, scale->src[0]) ||
-            scale->ne[2] != 1 || scale->ne[3] != 1 || !ggml_is_contiguous(silu) ||
-            lo->ne[0] > scale->ne[0] || scale->ne[0] > GGML_PAD(lo->ne[0], MATRIX_ROW_PADDING)) {
-        return 0;
-    }
-    const int idxs[3] = { i, j, k };
-    const ggml_op ops[3] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT };
-    const int outs[2] = { i, k };
-    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 2) || !ggml_cuda_mmvq_reads_plain_q8_1(mm, cc)) {
-        return 0;
-    }
-
-    const int64_t n_lo  = lo->ne[0];
-    const int64_t n_pad = GGML_PAD(n_lo, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> q8_1(cuda_ctx->pool(), silu->ne[1] * n_pad / QK8_1 * sizeof(block_q8_1));
-    ggml_cuda_scale_silu_q8_1(*cuda_ctx, scale, n_lo, q8_1.get(), n_pad);
-    ggml_cuda_mmvq_with_q8_1(*cuda_ctx, mm, q8_1.get());
-    return k - i;
 }
 
 // Consecutive MMVQ matmuls that read the same src1 (qkv + z and beta/alpha of the gated-delta-net layers, q/k/v of attention) each launch their own
@@ -2861,12 +2818,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
-            return n;
-        }
-    }
-
-    if (node->op == GGML_OP_SCALE) {
-        if (int n = ggml_cuda_try_fuse_scale_silu_mmvq(cuda_ctx, cgraph, i)) {
             return n;
         }
     }

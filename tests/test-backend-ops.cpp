@@ -4653,25 +4653,6 @@ static test_case * make_test_mul_mat_shared_src1(ggml_type type_a, int64_t k, in
     });
 }
 
-// SCALE -> SILU (of the first n_lo values) -> MUL_MAT: the hyper-connection chain of qwen4exp; the scale result keeps another reader (n_extra values)
-static test_case * make_test_scale_silu_mul_mat(ggml_type type_a, int64_t n_lo, int64_t n_extra, int64_t n_out, int64_t n_tokens) {
-    return new test_q8_1_fusion("SCALE_SILU_MUL_MAT", "type_a=" + std::string(ggml_type_name(type_a)) + ",n_lo=" + std::to_string(n_lo) +
-            ",n_extra=" + std::to_string(n_extra) + ",n_out=" + std::to_string(n_out) + ",n_tokens=" + std::to_string(n_tokens), 4.0f, [=](ggml_context * ctx) {
-        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + n_extra, n_tokens);
-        ggml_tensor * w = ggml_new_tensor_2d(ctx, type_a, n_lo, n_out);
-        ggml_set_name(x, "x");
-        ggml_set_name(w, "w");
-
-        ggml_tensor * s     = ggml_scale(ctx, x, 0.25f);
-        ggml_tensor * lo    = ggml_view_2d(ctx, s, n_lo, n_tokens, s->nb[1], 0);
-        ggml_tensor * extra = ggml_view_2d(ctx, s, n_extra, n_tokens, s->nb[1], n_lo*sizeof(float));
-        ggml_tensor * mm    = ggml_mul_mat(ctx, w, ggml_silu(ctx, lo));
-        ggml_tensor * out   = ggml_concat(ctx, mm, ggml_cont(ctx, extra), 0);
-        ggml_set_name(out, "out");
-        return out;
-    });
-}
-
 // RMS_NORM -> MUL(w) [-> MUL(act(gate))] -> RESHAPE -> MUL_MAT: the hyper-connection norm (plain: the MUL result is read again) and the
 // gated norm of the gated-delta-net layers (act = sigmoid for qwen4exp, silu for qwen3.5/next); act < 0 means no gate
 static test_case * make_test_rms_norm_mul_mul_mat(ggml_type type_a, std::array<int64_t, 3> ne, int act, int64_t n_out) {
@@ -13037,9 +13018,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     for (ggml_type type_a : { GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K }) {
-        for (int64_t nt : { 1, 4 }) {
-            test_cases.emplace_back(make_test_scale_silu_mul_mat(type_a, 256, 4, 512, nt));
-        }
         test_cases.emplace_back(make_test_rms_norm_mul_mul_mat(type_a, { 128, 32, 1 }, GGML_UNARY_OP_SIGMOID, 256));
         test_cases.emplace_back(make_test_rms_norm_mul_mul_mat(type_a, { 128, 32, 4 }, GGML_UNARY_OP_SILU,    256));
         test_cases.emplace_back(make_test_rms_norm_mul_mul_mat(type_a, { 512, 4, 1 },  -1,                    256));
