@@ -991,6 +991,12 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
+        // WHY: an iteration covers two 128-value halves. When K is not a multiple of ITER_K (Flash-Next down k = 640 with Q5_1/Q8_0:
+        // 2.5 iterations; Inkling NVFP4 down k = 1152; gpt-oss MXFP4) the last iteration's second half lies past the row. It only
+        // multiplies zero-padded src1 by the next row's weights, so skip it: -17..-20% MMQ work on those matmuls, results unchanged.
+        // kb0_stop is uniform over the block (the barriers stay matched) and a K iteration is a whole number of halves for k-quants
+        // (blocks_per_iter/2 == 0 there, the test is then always true).
+        if (kb0 + blocks_per_iter/2 < kb0_stop) {
         {
             const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
 #pragma unroll
@@ -1006,6 +1012,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
 
         __syncthreads();
+        }
     }
 
     if (fixup) {

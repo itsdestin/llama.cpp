@@ -14706,6 +14706,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
         }
     }
+    // Qwen3.8 Flash-Next experts (512 experts, top-10; down k = 640 is not a multiple of 256, hence Q5_1/Q8_0 there; gate/up Q4_K k = 2560).
+    // m is cut so the CPU reference stays cheap, the k and the expert/top-k counts are the real ones. n covers MMVQ (1-8), few-row MMQ and MMQ.
+    for (int64_t n : {1, 2, 4, 5, 8, 16, 32, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_1, GGML_TYPE_F32, 512, 10, false, 64, n, 640));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 512, 10, false, 64, n, 640));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 512, 10, false, 64, n, 2560));
+    }
+    // dense MMQ with k not a multiple of 256 (k = 640: 2.5 iterations, k = 1152: 4.5): the skipped last half-iteration in mul_mat_q_process_tile
+    for (ggml_type type_a : {GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q5_0, GGML_TYPE_MXFP4, GGML_TYPE_NVFP4}) {
+        for (int64_t k : {640, 1152, 960}) {
+            for (int64_t n : {16, 100, 512}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 256, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+    // Inkling 2 Mini decode / verify token counts (the existing cases above only cover 32 and 512)
+    for (int64_t n : {1, 4, 8, 16}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 128, 8, false, 2304, n, 1152));
+    }
 
 #if 0
     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.
