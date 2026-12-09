@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <functional>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
@@ -1474,6 +1475,13 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+// what a fusion needs to know about the stream region the graph loop is in
+struct ggml_cuda_region_view {
+    const std::unordered_map<const ggml_tensor *, int> * streams; // node -> stream number, absent: the main stream
+    int                  join_idx;                                 // index of the join node in the graph being run
+    const std::function<void()> * join;                            // run the join now: the main stream waits for the forked ones
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1488,8 +1496,9 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
-    // WHY: set by the graph loop; the nodes of a fork/join region run on several streams, so a fusion that merges nodes must not start inside one
-    bool in_concurrent_region = false;
+    // WHY: set by the graph loop while it runs a fork/join region (the nodes of a region run on several streams): fusions use it to
+    // keep their nodes on one stream, or to end at the join node (ggml_cuda_fuse_region_ok in fusion.cu); null outside a region
+    const ggml_cuda_region_view * region = nullptr;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context

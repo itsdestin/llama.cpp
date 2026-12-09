@@ -1,114 +1,6 @@
-#include "unary.cuh"
+#include "ew.cuh"
 #include "convert.cuh"
 #include <limits>
-
-static __device__ __forceinline__ float op_abs(float x) {
-    return fabsf(x);
-}
-
-static __device__ __forceinline__ float op_sgn(float x) {
-    return (x > 0.f ? 1.f : ((x < 0.f ? -1.f : 0.f)));
-}
-
-static __device__ __forceinline__ float op_neg(float x) {
-    return -x;
-}
-
-static __device__ __forceinline__ float op_step(float x) {
-    return x > 0.0f;
-}
-
-static __device__ __forceinline__ float op_gelu(float x) {
-    return ggml_cuda_op_gelu_single(x);
-}
-
-static __device__ __forceinline__ float op_gelu_erf(float x) {
-    const float SQRT_2_INV = 0.70710678118654752440084436210484f;
-
-    return 0.5f*x*(1.0f + erff(x*SQRT_2_INV));
-}
-
-static __device__ __forceinline__ float op_gelu_quick(float x) {
-    const float GELU_QUICK_COEF = -1.702f;
-
-    return x * (1.0f / (1.0f + expf(GELU_QUICK_COEF * x)));
-}
-
-static __device__ __forceinline__ float op_silu(float x) {
-    return ggml_cuda_op_silu_single(x);
-}
-
-static __device__ __forceinline__ float op_tanh(float x) {
-    return tanhf(x);
-}
-
-static __device__ __forceinline__ float op_relu(float x) {
-    return fmaxf(x, 0);
-}
-
-static __device__ __forceinline__ float op_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
-}
-
-static __device__ __forceinline__ float op_hardsigmoid(float x) {
-    return fminf(1.0f, fmaxf(0.0f, (x + 3.0f) / 6.0f));
-}
-
-static __device__ __forceinline__ float op_hardswish(float x) {
-    return x * fminf(1.0f, fmaxf(0.0f, (x + 3.0f) / 6.0f));
-}
-
-static __device__ __forceinline__ float op_exp(float x) {
-    return expf(x);
-}
-
-static __device__ __forceinline__ float op_sqr(float x) {
-    return x * x;
-}
-
-static __device__ __forceinline__ float op_sqrt(float x) {
-    return sqrtf(x);
-}
-
-static __device__ __forceinline__ float op_sin(float x) {
-    return sinf(x);
-}
-
-static __device__ __forceinline__ float op_cos(float x) {
-    return cosf(x);
-}
-
-static __device__ __forceinline__ float op_log(float x) {
-    return logf(x);
-}
-
-static __device__ __forceinline__ float op_expm1(float x) {
-    return expm1f(x);
-}
-
-static __device__ __forceinline__ float op_softplus(float x) {
-    return (x > 20.0f) ? x : log1pf(expf(x));
-}
-
-static __device__ __forceinline__ float op_elu(float x) {
-    return (x > 0.f) ? x : expm1f(x);
-}
-
-static __device__ __forceinline__ float op_floor(float x) {
-    return floorf(x);
-}
-
-static __device__ __forceinline__ float op_ceil(float x) {
-    return ceilf(x);
-}
-
-static __device__ __forceinline__ float op_round(float x) {
-    return roundf(x);
-}
-
-static __device__ __forceinline__ float op_trunc(float x) {
-    return trunc(x);
-}
 
 template <float (*op)(float), typename T>
 static __global__ void unary_op_kernel(const T * x, T * dst, const int k) {
@@ -714,48 +606,8 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     }
 }
 
-/* generic elementwise chain, see ggml_cuda_ew_program (unary.cuh) */
 
-static __device__ __forceinline__ float ew_unary(const int fn, const float x) {
-    switch (fn) {
-#define X(e, f) case GGML_UNARY_OP_##e: return f(x);
-        GGML_CUDA_EW_UNARY_OPS(X)
-#undef X
-        default: return x;
-    }
-}
-
-static __device__ __forceinline__ float ew_read(const ggml_cuda_ew_operand & o, const uint32_t i, const uint32_t (&c)[4]) {
-    const int64_t off = o.dense ? int64_t(i) : c[0]*o.s[0] + c[1]*o.s[1] + c[2]*o.s[2] + c[3]*o.s[3];
-    switch (o.type) {
-        case GGML_TYPE_F16:  return ggml_cuda_cast<float>(((const half *)        o.data)[off]);
-        case GGML_TYPE_BF16: return ggml_cuda_cast<float>(((const nv_bfloat16 *) o.data)[off]);
-        default:             return ((const float *) o.data)[off];
-    }
-}
-
-// the separately rounded mul/add/sub of the unfused chain (no FMA contraction across nodes)
-static __device__ __forceinline__ float ew_apply(const ggml_cuda_ew_step & st, const float x, const uint32_t i, const uint32_t (&c)[4]) {
-    float y = 0.0f;
-    if (st.op == GGML_OP_ADD || st.op == GGML_OP_SUB || st.op == GGML_OP_MUL || st.op == GGML_OP_DIV) {
-        y = ew_read(st.t, i, c);
-    }
-    switch (st.op) {
-        case GGML_OP_ADD:   return __fadd_rn(x, y);
-        case GGML_OP_SUB:   return st.swap ? __fsub_rn(y, x) : __fsub_rn(x, y);
-        case GGML_OP_MUL:   return __fmul_rn(x, y);
-        case GGML_OP_DIV:   return st.swap ? y / x : x / y;
-        case GGML_OP_SCALE: return st.a * x + st.b;
-        case GGML_OP_CLAMP: return fminf(fmaxf(x, st.a), st.b);
-        case GGML_OP_SQR:   return op_sqr(x);
-        case GGML_OP_SQRT:  return op_sqrt(x);
-        case GGML_OP_SIN:   return op_sin(x);
-        case GGML_OP_COS:   return op_cos(x);
-        case GGML_OP_LOG:   return op_log(x);
-        case GGML_OP_UNARY: return ew_unary(st.fn, x);
-        default:            return x;
-    }
-}
+/* generic elementwise chain, see ggml_cuda_ew_program (ew.cuh) */
 
 // N is the step count, so the loop unrolls and the program is read at constant offsets of the kernel arguments
 template <int N>
@@ -777,14 +629,8 @@ static __global__ void ew_chain_kernel(const ggml_cuda_ew_program p, const uint3
     for (int s = 1; s < N; ++s) {
         x = ew_apply(p.step[s], x, i, c);
     }
-
     // every operand is read above, so a dense output may alias a dense input
-    const int64_t off = p.dst.dense ? int64_t(i) : c[0]*p.dst.s[0] + c[1]*p.dst.s[1] + c[2]*p.dst.s[2] + c[3]*p.dst.s[3];
-    switch (p.dst.type) {
-        case GGML_TYPE_F16:  ((half *)        p.dst.data)[off] = ggml_cuda_cast<half>(x);        break;
-        case GGML_TYPE_BF16: ((nv_bfloat16 *) p.dst.data)[off] = ggml_cuda_cast<nv_bfloat16>(x); break;
-        default:             ((float *)       p.dst.data)[off] = x;                              break;
-    }
+    ew_write(p.dst, i, c, x);
 }
 
 template <int N>

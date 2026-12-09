@@ -91,46 +91,6 @@ void ggml_cuda_op_geglu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-// ---- generic elementwise chain ----
-// WHY: one kernel runs any run of consecutive elementwise nodes (each reading the previous result plus at most one other
-// tensor) as a tiny per-element program. It replaces the hand-written fused ops (unary*mul, relu^2, sigmoid-gate*x+r, softcap,
-// snake, multi add/mul, hc weights) and their pattern matchers, and fuses every other such chain a model produces for free.
-// The matcher is ggml_cuda_try_fuse_ew_chain (fusion.cu).
-
-#define GGML_CUDA_EW_MAX_STEPS 9 // the initial load plus up to 8 nodes
-
-// the unary ops a chain may contain: X(ggml_unary_op suffix, device function in unary.cu); one list for matcher and kernel
-#define GGML_CUDA_EW_UNARY_OPS(X) \
-    X(ABS, op_abs) X(NEG, op_neg) X(GELU, op_gelu) X(GELU_ERF, op_gelu_erf) X(GELU_QUICK, op_gelu_quick) X(SILU, op_silu) \
-    X(TANH, op_tanh) X(RELU, op_relu) X(SIGMOID, op_sigmoid) X(HARDSIGMOID, op_hardsigmoid) X(HARDSWISH, op_hardswish) \
-    X(EXP, op_exp) X(SOFTPLUS, op_softplus) X(ELU, op_elu)
-
-// a tensor read (or written) at the output coordinates
-struct ggml_cuda_ew_operand {
-    const char * data  = nullptr;
-    int64_t      s[4]  = {};                 // strides in elements, 0 where the tensor broadcasts
-    ggml_type    type  = GGML_TYPE_F32;      // F32, F16 or BF16
-    bool         dense = false;              // same layout as the output: element i
-};
-
-struct ggml_cuda_ew_step {
-    int                  op   = GGML_OP_NONE; // NONE: x = load t. ADD/SUB/MUL/DIV: x = x op t. SCALE: a*x+b. CLAMP: [a, b]. SQR SQRT SIN COS LOG, UNARY: fn
-    int                  fn   = 0;            // ggml_unary_op
-    bool                 swap = false;        // t op x instead of x op t (SUB, DIV)
-    float                a    = 0.0f;
-    float                b    = 0.0f;
-    ggml_cuda_ew_operand t;
-};
-
-struct ggml_cuda_ew_program {
-    int                  n_steps = 0;
-    int64_t              ne[4]   = {};        // output shape: the iteration space
-    ggml_cuda_ew_step    step[GGML_CUDA_EW_MAX_STEPS];
-    ggml_cuda_ew_operand dst;
-};
-
-void ggml_cuda_op_ew_chain(ggml_backend_cuda_context & ctx, const ggml_cuda_ew_program & p);
-
 __device__ __forceinline__ float ggml_cuda_op_silu_single(float x) {
     return x / (1.0f + expf(-x));
 }

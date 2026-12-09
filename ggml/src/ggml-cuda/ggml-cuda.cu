@@ -2760,13 +2760,13 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             }
             break;
         case GGML_OP_NORM:
-            ggml_cuda_op_norm(ctx, dst);
+            ggml_cuda_op_row_norm(ctx, dst);
             break;
         case GGML_OP_GROUP_NORM:
             ggml_cuda_op_group_norm(ctx, dst);
             break;
         case GGML_OP_L2_NORM:
-            ggml_cuda_op_l2_norm(ctx, dst);
+            ggml_cuda_op_row_norm(ctx, dst);
             break;
         case GGML_OP_CONCAT:
             ggml_cuda_op_concat(ctx, dst);
@@ -2793,7 +2793,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_silu_back(ctx, dst);
             break;
         case GGML_OP_RMS_NORM:
-            ggml_cuda_op_rms_norm(ctx, dst);
+            ggml_cuda_op_row_norm(ctx, dst);
             break;
         case GGML_OP_RMS_NORM_BACK:
             ggml_cuda_op_rms_norm_back(ctx, dst);
@@ -3343,6 +3343,19 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
     };
 
+    // the main stream waits for the forked ones and the region ends; a fusion that ends at the join node calls it before it launches
+    const std::function<void()> join_region = [&]() {
+        cuda_ctx->curr_stream_no = 0;
+        for (int i = 1; i <= concurrent_event->n_streams; ++i) {
+            // Wait on join events of forked streams in the main stream
+            CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[i - 1], cuda_ctx->stream(cuda_ctx->device, i)));
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), concurrent_event->join_events[i - 1]));
+        }
+
+        is_concurrent_event_active = false;
+        concurrent_event           = nullptr;
+    };
+
     while (!graph_evaluated_or_captured) {
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
@@ -3436,16 +3449,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_ASSERT(concurrent_event);
 
                     if (node == concurrent_event->join_node) {
-                        cuda_ctx->curr_stream_no = 0;
-                        for (int i = 1; i <= concurrent_event->n_streams; ++i) {
-                            // Wait on join events of forked streams in the main stream
-                            CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[i - 1],
-                                                       cuda_ctx->stream(cuda_ctx->device, i)));
-                            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), concurrent_event->join_events[i - 1]));
-                        }
-
-                        is_concurrent_event_active = false;
-                        concurrent_event           = nullptr;
+                        join_region();
                     } else {
                         // region nodes not mapped to a concurrent stream run on the main stream:
                         // this keeps the routed branch on the main stream while only the shared
@@ -3501,14 +3505,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (join_idx > i) {
                     cgraph->n_nodes = join_idx;
                 }
-                cuda_ctx->in_concurrent_region = is_concurrent_event_active;
+                ggml_cuda_region_view region;
+                if (is_concurrent_event_active) {
+                    region = { &concurrent_event->stream_mapping, join_idx, &join_region };
+                }
+                cuda_ctx->region = is_concurrent_event_active ? &region : nullptr;
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                 cgraph->n_nodes = saved_n_nodes;
 
                 // Safety net: the cap above should make this impossible, but if a future fusion
                 // pattern ever bypasses ggml_can_fuse's bounds check and still crosses the join,
                 // fail loudly here instead of with a cryptic capture-time "unjoined work" abort.
-                GGML_ASSERT(!(join_idx > i && join_idx <= i + nodes_to_skip) &&
+                cuda_ctx->region = nullptr;
+                // a fusion may end at the join node, but then it has run the join (join_region) before it launched
+                GGML_ASSERT(!(is_concurrent_event_active && join_idx > i && join_idx <= i + nodes_to_skip) &&
                             "op-fusion crossed a concurrent-region join node");
 
                 if (nodes_to_skip != 0) {
