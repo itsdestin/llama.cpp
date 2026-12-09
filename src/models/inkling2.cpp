@@ -373,7 +373,9 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        ggml_tensor * rel_bias = ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
+        // review F6: the prefill form below concatenates an F32 column, so the table must be F32 (it may be stored F16/BF16)
+        ggml_tensor * rel_bias = layer.attn_rel_bias->type == GGML_TYPE_F32 ? layer.attn_rel_bias : ggml_cast(ctx0, layer.attn_rel_bias, GGML_TYPE_F32);
+        rel_bias = ggml_pad(ctx0, rel_bias, 0, 1, 0, 0);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         ggml_tensor * bias;

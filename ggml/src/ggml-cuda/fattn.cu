@@ -1025,7 +1025,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             const bool fast_fp16     = fast_fp16_available(cc);
             const bool native_q8_0   = fast_fp16 && ggml_cuda_fattn_kv_native_q8_0(K, V, dst);
             const bool native_v_q8_0 = fast_fp16 && ggml_cuda_fattn_kv_native_v_q8_0(K, V, dst);
-            if (!((native_q8_0 || native_v_q8_0) && gqa_opt_applies)) {
+            // WHY (review F4.2): the native-q8_0 tile for 1-2 queries was only run on RDNA3.5; other archs keep the VEC kernel
+            if (!((native_q8_0 || native_v_q8_0) && gqa_opt_applies && GGML_CUDA_CC_IS_RDNA3_5(cc))) {
                 if (Q->ne[1] <= 2) {
                     return BEST_FATTN_KERNEL_VEC;
                 }
