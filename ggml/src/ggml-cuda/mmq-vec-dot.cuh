@@ -473,7 +473,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-// Used for Q3_K, IQ2_S, and IQ2_XS:
+// Used for NVFP4, Q3_K, IQ2_S, and IQ2_XS:
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -495,32 +495,46 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
-    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
+    // WHY: the weight scales are per 16 values but the q8_1 activation scale is per 32, so two k16 MMAs share dB.
+    // Scaling each k16 result separately cost ~4 VALU ops and one LDS read per accumulator element per MMA; on
+    // RDNA3/3.5 WMMA runs on the VALU, so that epilogue (not the WMMA) bounded NVFP4 MoE prefill. Combining
+    // the pair first, (C0*dA0 + C1*dA1)*dB, needs 2.5 ops per element-MMA and one 8-byte LDS read per pair.
+    // Same math, only fp32 rounding order differs.
+    static_assert(MMQ_TILE_NE_K % QI8_1 == 0 && QI8_1 == 8, "k16 pairs must cover one q8_1 scale");
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
         const int k0 = k00 + k01;
 
-        tile_A A[ntx];
+        tile_A A0[ntx];
+        tile_A A1[ntx];
 #pragma unroll
         for (int n = 0; n < ntx; ++n) {
-            load_ldmatrix(A[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+            load_ldmatrix(A0[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0,     sram_stride);
+            load_ldmatrix(A1[n], x_qs + (i0 + n*tile_A::I)*sram_stride + k0 + 4, sram_stride);
         }
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-            tile_B B;
-            load_ldmatrix(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K);
+            tile_B B0;
+            tile_B B1;
+            load_ldmatrix(B0, y_qs + j0*MMQ_TILE_Y_K + k01,     MMQ_TILE_Y_K);
+            load_ldmatrix(B1, y_qs + j0*MMQ_TILE_Y_K + k01 + 4, MMQ_TILE_Y_K);
 
             const int j = j0 + tile_C::get_j(0);
             const float dB = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
 
 #pragma unroll
             for (int n = 0; n < ntx; ++n) {
-                tile_C C;
-                mma(C, A[n], B);
+                tile_C C0;
+                tile_C C1;
+                mma(C0, A0[n], B0);
+                mma(C1, A1[n], B1);
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
                     const int i = i0 + n*tile_C::I + tile_C::get_i(l);
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l] * x_df[i*sram_stride + k0/4] * dB;
+                    // k0/4 is even (k0 % 8 == 0) and sram_stride is even: the two scales are one aligned float2.
+                    const float2 dA = *(const float2 *) (x_df + i*sram_stride + k0/4);
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += (C0.x[l]*dA.x + C1.x[l]*dA.y) * dB;
                 }
             }
         }
