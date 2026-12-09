@@ -679,20 +679,38 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_embd = cur;
 
     // WHY: a draft step reads the whole output matrix (about 80% of its bytes: 248k rows x n_embd) to score every
-    // token, but drafts only need the common ones. Score the first rows (Qwen's ids run roughly most to least
-    // frequent), pad the rest with a very low logit so the logits keep their n_vocab shape. The target still
-    // verifies every token, so output is unchanged; only drafts of rare tokens are lost. LLAMA_MTP_HEAD_ROWS=<rows> (e.g. 98304) turns it on; default is the full head.
-    static const int64_t head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 0;  // WHY (review2 R2-4): opt-in until the acceptance A/B; 0 = full head
+    // token, but drafts only need the common ones. Score the first rows (ids run roughly most to least frequent) PLUS the
+    // trailing run of non-normal tokens (end of turn, <think>, <tool_call>, ... all sit at the end of Qwen's vocab; read from
+    // the vocab's own token attributes, not hardcoded), and give the rows in between a very low logit so the logits keep their
+    // n_vocab shape. The target still verifies every token, so output is unchanged; only drafts of rare words are lost.
+    // Falls back to the full head when a non-normal token sits anywhere else in the cut range.
+    // LLAMA_MTP_HEAD_ROWS=<rows> sets the row count (default 98304), 0 turns the trim off.
+    static const int64_t head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 98304;
     const int64_t n_out_rows = model.output->ne[1];
+    int64_t tail_start = n_out_rows;
     if (head_rows > 0 && head_rows < n_out_rows) {
+        const auto & vocab = model.vocab;
+        while (tail_start > head_rows && tail_start - 1 < (int64_t) vocab.n_tokens() && !vocab.is_normal((llama_token) (tail_start - 1))) {
+            tail_start--;
+        }
+        for (int64_t i = head_rows; i < tail_start; ++i) {
+            if (i < (int64_t) vocab.n_tokens() && !vocab.is_normal((llama_token) i)) { tail_start = -1; break; } // scattered specials: no trim
+        }
+    }
+    if (head_rows > 0 && head_rows < n_out_rows && tail_start >= head_rows) {
         // rows are contiguous, so a leading-rows view is a valid smaller matrix of any type
         ggml_tensor * out_head = ggml_view_2d(ctx0, model.output, model.output->ne[0], head_rows, model.output->nb[1], 0);
-        cur = build_lora_mm(out_head, cur);
-        // pad adds zeros: shift up before and down after so the padded tail lands at -pad_shift (real top logits are far above)
+        ggml_tensor * head = build_lora_mm(out_head, cur);
+        // pad adds zeros: shift up before and down after so the padded rows land at -pad_shift (real top logits are far above)
         const float pad_shift = 256.0f;
-        cur = ggml_scale_bias(ctx0, cur, 1.0f, pad_shift);
-        cur = ggml_pad(ctx0, cur, (int) (n_out_rows - head_rows), 0, 0, 0);
-        cur = ggml_scale_bias(ctx0, cur, 1.0f, -pad_shift);
+        head = ggml_scale_bias(ctx0, head, 1.0f, pad_shift);
+        head = ggml_pad(ctx0, head, (int) (tail_start - head_rows), 0, 0, 0);
+        head = ggml_scale_bias(ctx0, head, 1.0f, -pad_shift);
+        if (tail_start < n_out_rows) {
+            ggml_tensor * out_tail = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_out_rows - tail_start, model.output->nb[1], tail_start*model.output->nb[1]);
+            head = ggml_concat(ctx0, head, build_lora_mm(out_tail, cur), 0);
+        }
+        cur = head;
     } else {
         cur = build_lora_mm(model.output, cur);
     }

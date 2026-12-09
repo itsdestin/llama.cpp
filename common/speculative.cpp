@@ -2920,6 +2920,17 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // LLAMA_SPEC_ADAPT, block drafters (DFlash family, n-gram): a draft arrives at full length in one pass, so the length is cut afterwards.
+    // pos_acc[i] = running chance that draft token i is accepted GIVEN that tokens 0..i-1 were; a token is kept while the chance that
+    // the whole draft up to it is accepted (product) is at least row_ms * tokens/ms, i.e. while its expected gain beats one more verify row.
+    // MTP does the same inside its own loop with the head's real probabilities.
+    float   adapt_row_ms = 0.0f;
+    double  adapt_tpm    = 0.0;
+    int64_t adapt_t_us   = 0;
+    int64_t adapt_toks   = 0;
+    std::vector<float>    pos_acc  = std::vector<float>(64, 0.6f);
+    std::vector<uint16_t> n_drafted = std::vector<uint16_t>(64, 0); // per seq: length of the last draft that was handed out
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3533,6 +3544,9 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
     });
+    if (const char * e = getenv("LLAMA_SPEC_ADAPT")) { // see the pos_acc comment in struct common_speculative; 1 = default 6 ms
+        result->adapt_row_ms = atof(e) == 1.0 ? 6.0f : (float) atof(e);
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -3628,6 +3642,16 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
+    if (spec->adapt_row_ms > 0.0f) {
+        const int64_t now = ggml_time_us();
+        if (spec->adapt_t_us > 0 && spec->adapt_toks > 0 && now > spec->adapt_t_us) {
+            const double tpm = (double) spec->adapt_toks / ((now - spec->adapt_t_us) / 1000.0);
+            spec->adapt_tpm = spec->adapt_tpm > 0.0 ? 0.8*spec->adapt_tpm + 0.2*tpm : tpm;
+        }
+        spec->adapt_t_us = now;
+        spec->adapt_toks = 0;
+    }
+
     for (auto & impl : spec->impls) {
         {
             common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
@@ -3661,6 +3685,23 @@ void common_speculative_draft(common_speculative * spec) {
                         }
                     }
                 }
+
+                if (spec->adapt_row_ms > 0.0f && !result.empty() && impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                    const float thr = (float) (spec->adapt_row_ms * spec->adapt_tpm);
+                    float chain = 1.0f;
+                    size_t keep = 0;
+                    while (keep < result.size() && keep < spec->pos_acc.size()) {
+                        chain *= spec->pos_acc[keep];
+                        if (chain < thr) { break; }
+                        keep++;
+                    }
+                    if (keep < result.size()) {
+                        result.resize(keep);
+                        if (dp.result_q && !dp.result_q->empty()) { dp.result_q->resize(keep); }
+                    }
+                }
+
+                spec->n_drafted[seq_id] = (uint16_t) result.size();
 
                 if (!result.empty()) {
                     SPC_DBG("called impl %s, hist size = %zu, call_count = %zu, gen = %zu\n",
@@ -3697,6 +3738,14 @@ void common_speculative_draft(common_speculative * spec) {
 
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
     common_speculative_impl * impl = spec->impl_last[seq_id];
+
+    if (spec->adapt_row_ms > 0.0f) {
+        spec->adapt_toks += (int64_t) n_accepted + 1;
+        const size_t n = std::min<size_t>(spec->n_drafted[seq_id], spec->pos_acc.size());
+        for (size_t i = 0; i < n && i <= n_accepted; ++i) { // token i was reached iff tokens 0..i-1 were accepted
+            spec->pos_acc[i] = 0.9f*spec->pos_acc[i] + 0.1f*(i < n_accepted ? 1.0f : 0.0f);
+        }
+    }
 
     if (impl == nullptr) {
         GGML_ASSERT(n_accepted == 0);
