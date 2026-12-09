@@ -1,6 +1,6 @@
 #include "moe-ffn-decode.cuh"
+#include "fused-region.cuh"
 #include "unary.cuh"
-#include "vecdotq.cuh"
 
 #include "ggml-impl.h"
 
@@ -20,12 +20,6 @@
 //            w[slot] * down[slot].h in a fixed order (deterministic), writes dst.
 // Only requires wave32 (RDNA3/3.5); the host refuses everything else.
 
-#define MFD_BLOCKS  80     // upper bound on the grid; the host shrinks it to what is co-resident (occupancy), see below
-#define MFD_WARPS   16
-#define MFD_THREADS (MFD_WARPS * 32)
-#define MFD_RD      2      // output rows per warp in the down phase
-#define MFD_GROUP   8      // routed slots processed together (ILP); n_used > 8 loops over groups
-
 struct mfd_dev {
     const float * x; const float * router; float * dst; const float * sh_inp;
     const char * g, * u, * d, * sg, * su, * sd;
@@ -35,80 +29,6 @@ struct mfd_dev {
     bool sigmoid_gate, norm_w, has_shared; float w_scale;
     float * logits; float * h; unsigned * bar;
 };
-
-// sense-reversing barrier on a zero-initialised pair of words that returns to its initial state each time.
-// Release: __threadfence by every thread before arriving; acquire: __threadfence after leaving (drops stale L0 lines).
-static __device__ __forceinline__ void mfd_grid_sync(unsigned * bar) {
-    const unsigned nblocks = gridDim.x;
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const unsigned gen = __hip_atomic_load(bar + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-        if (__hip_atomic_fetch_add(bar, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == nblocks - 1) {
-            __hip_atomic_store(bar, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_fetch_add(bar + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        } else {
-            while (__hip_atomic_load(bar + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == gen) {
-                __builtin_amdgcn_s_sleep(1);
-            }
-        }
-    }
-    __syncthreads();
-    __threadfence();
-}
-
-// acc[s][r] += dot(row r of slot s, y[s]) per lane (caller reduces over the warp). Same lane mapping as MMVQ.
-template <ggml_type T, int NS, int NR>
-static __device__ __forceinline__ void mfd_dots(const char * const (&rp)[NS], const size_t rstride,
-        const block_q8_1 * const (&y)[NS], const int nblk, const int lane, float (&acc)[NS][NR]) {
-    constexpr int qk  = ggml_cuda_type_traits<T>::qk;
-    constexpr int qi  = ggml_cuda_type_traits<T>::qi;
-    constexpr int vdr = get_vdr_mmvq(T);
-    constexpr vec_dot_q_cuda_t dot = get_vec_dot_q_cuda(T);
-    for (int kbx = lane / (qi / vdr); kbx < nblk; kbx += vdr * 32 / qi) {
-        const int kby = kbx * (qk / QK8_1);
-        const int kqs = vdr * (lane % (qi / vdr));
-#pragma unroll
-        for (int s = 0; s < NS; ++s) {
-#pragma unroll
-            for (int r = 0; r < NR; ++r) {
-                acc[s][r] += dot(rp[s] + r * rstride, y[s] + kby, kbx, kqs);
-            }
-        }
-    }
-}
-
-template <int NS, int NR>
-static __device__ __forceinline__ void mfd_dots_t(const int type, const char * const (&rp)[NS], const size_t rstride,
-        const block_q8_1 * const (&y)[NS], const int nblk, const int lane, float (&acc)[NS][NR]) {
-    switch (type) {
-        case GGML_TYPE_Q4_0: mfd_dots<GGML_TYPE_Q4_0, NS, NR>(rp, rstride, y, nblk, lane, acc); break;
-        case GGML_TYPE_Q8_0: mfd_dots<GGML_TYPE_Q8_0, NS, NR>(rp, rstride, y, nblk, lane, acc); break;
-        case GGML_TYPE_Q4_K: mfd_dots<GGML_TYPE_Q4_K, NS, NR>(rp, rstride, y, nblk, lane, acc); break;
-        case GGML_TYPE_Q5_K: mfd_dots<GGML_TYPE_Q5_K, NS, NR>(rp, rstride, y, nblk, lane, acc); break;
-        case GGML_TYPE_Q6_K: mfd_dots<GGML_TYPE_Q6_K, NS, NR>(rp, rstride, y, nblk, lane, acc); break;
-        default: break;  // the host only accepts the types above
-    }
-}
-
-static bool mfd_type_ok(int t) {
-    return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K;
-}
-
-// quantize n floats (n % 32 == 0) to q8_1 blocks in smem, one warp per block; same arithmetic as quantize_q8_1
-static __device__ __forceinline__ void mfd_quant(block_q8_1 * y, const float * src, const int n, const int warp, const int lane) {
-    for (int b = warp; b < n / QK8_1; b += MFD_WARPS) {
-        const float xi   = src[b * QK8_1 + lane];
-        const float amax = warp_reduce_max<32>(fabsf(xi));
-        const float d    = amax / 127.0f;
-        const int8_t q   = amax == 0.0f ? 0 : roundf(xi / d);
-        const int   sum  = warp_reduce_sum<32>((int) q);
-        y[b].qs[lane] = q;
-        if (lane == 0) {
-            y[b].ds = make_half2(d, d * sum);
-        }
-    }
-}
 
 __launch_bounds__(MFD_THREADS, 1)
 static __global__ void moe_ffn_decode_kernel(const mfd_dev p) {
@@ -269,12 +189,12 @@ static __global__ void moe_ffn_decode_kernel(const mfd_dev p) {
 }
 
 // The barrier words live for the whole process; they are zeroed once and every use leaves them zeroed again.
-// Allocated at backend init (ggml_cuda_moe_ffn_decode_init) so no cudaMalloc happens during graph capture;
+// Allocated at backend init (ggml_cuda_region_init) so no cudaMalloc happens during graph capture;
 // the lazy path below only exists as a safety net.
 static unsigned * g_mfd_bar[GGML_CUDA_MAX_DEVICES] = {};
 static std::mutex g_mfd_mu;
 
-void ggml_cuda_moe_ffn_decode_init(int device) {
+void ggml_cuda_region_init(int device) {
     std::lock_guard<std::mutex> lock(g_mfd_mu);
     if (!g_mfd_bar[device] && GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[device].cc)) {
         ggml_cuda_set_device(device);
@@ -283,12 +203,10 @@ void ggml_cuda_moe_ffn_decode_init(int device) {
     }
 }
 
-static unsigned * mfd_barrier(int device) {
-    ggml_cuda_moe_ffn_decode_init(device);
+unsigned * ggml_cuda_region_barrier(int device) {
+    ggml_cuda_region_init(device);
     return g_mfd_bar[device];
 }
-
-static int mfd_qk_ok(int type, int n) { return n % ((type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0) ? 32 : 256) == 0; }
 
 bool ggml_cuda_moe_ffn_decode_supported(const ggml_cuda_moe_ffn_decode_args & a, int cc) {
     if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {  // RDNA3.5 is wave32, which the kernel assumes
@@ -326,7 +244,7 @@ void ggml_cuda_moe_ffn_decode(ggml_backend_cuda_context & ctx, const ggml_cuda_m
     p.tg = a.gate.type; p.tu = a.up.type; p.td = a.down.type; p.tsg = a.sh_gate.type; p.tsu = a.sh_up.type; p.tsd = a.sh_down.type;
     p.n_embd = a.n_embd; p.n_ff = a.n_ff; p.n_ff_sh = a.n_ff_sh; p.n_expert = a.n_expert; p.n_used = a.n_used; p.hs = hs;
     p.sigmoid_gate = a.sigmoid_gate; p.norm_w = a.norm_w; p.has_shared = sh; p.w_scale = a.w_scale;
-    p.logits = logits.get(); p.h = h.get(); p.bar = mfd_barrier(ctx.device);
+    p.logits = logits.get(); p.h = h.get(); p.bar = ggml_cuda_region_barrier(ctx.device);
 
     // smem holds x as q8_1 first, then (reused) h of every slot as q8_1
     const size_t blocks = std::max<size_t>(a.n_embd / QK8_1, (size_t) (a.n_used + sh) * hs / QK8_1);
@@ -345,15 +263,6 @@ void ggml_cuda_moe_ffn_decode(ggml_backend_cuda_context & ctx, const ggml_cuda_m
 // router matmul, by data flow rather than by a fixed node order, so it also works after graph_optimize reordering.
 // Exactness is enforced: every non-view node between the router matmul and the final ADD must belong to the block,
 // and nothing outside the block may read an intermediate.
-static bool mfd_is_view(const ggml_tensor * t) {
-    return t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE;
-}
-
-static const ggml_tensor * mfd_strip(const ggml_tensor * t) {
-    while (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) { t = t->src[0]; }
-    return t;
-}
-
 static bool mfd_op_allowed(const ggml_tensor * t) {
     switch (t->op) {
         case GGML_OP_MUL_MAT: case GGML_OP_MUL_MAT_ID: case GGML_OP_SOFT_MAX: case GGML_OP_ARGSORT: case GGML_OP_GET_ROWS:
@@ -384,25 +293,12 @@ static bool mfd_try_region(const ggml_cgraph * g, const std::unordered_map<const
         ggml_cuda_moe_ffn_decode_args & a) {
     const ggml_tensor * rt = g->nodes[lo];
     const ggml_tensor * fin = g->nodes[hi];
-    std::vector<char> mark(hi - lo + 1, 0);
-    std::vector<int>  st = { hi };
-    while (!st.empty()) {
-        const int k = st.back(); st.pop_back();
-        if (mark[k - lo]) { continue; }
-        mark[k - lo] = 1;
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            const ggml_tensor * src = g->nodes[k]->src[s];
-            if (!src) { continue; }
-            const auto it = idx.find(src);
-            if (it != idx.end() && it->second >= lo && it->second <= hi) { st.push_back(it->second); }
-        }
-    }
-    // exactness: the router matmul is inside, every non-view node in [lo, hi] is inside, nothing outside reads inside
-    if (!mark[0]) { return false; }
+    std::vector<char> mark;
+    if (!mfd_close(g, idx, lo, hi, mark, nullptr)) { return false; }
     int n_mm = 0, n_mmid = 0, n_add = 0, n_scale = 0, n_clamp = 0, n_div = 0, n_glu = 0, n_mul = 0, n_sig = 0, n_soft = 0;
     for (int k = lo; k <= hi; ++k) {
         const ggml_tensor * t = g->nodes[k];
-        if (!mark[k - lo]) { if (!mfd_is_view(t)) { return false; } continue; }
+        if (!mark[k - lo]) { continue; }
         if (!mfd_op_allowed(t)) { return false; }
         switch (t->op) {
             case GGML_OP_MUL_MAT: n_mm++; break;       case GGML_OP_MUL_MAT_ID: n_mmid++; break;
@@ -411,12 +307,6 @@ static bool mfd_try_region(const ggml_cgraph * g, const std::unordered_map<const
             case GGML_OP_GLU: n_glu++; break;          case GGML_OP_MUL: n_mul++; break;
             case GGML_OP_UNARY: n_sig++; break;        case GGML_OP_SOFT_MAX: n_soft++; break;
             default: break;
-        }
-    }
-    for (int k = hi + 1; k < g->n_nodes; ++k) {
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            const auto it = g->nodes[k]->src[s] ? idx.find(g->nodes[k]->src[s]) : idx.end();
-            if (it != idx.end() && it->second >= lo && it->second < hi && mark[it->second - lo]) { return false; }
         }
     }
     // the block is: router mm, softmax XOR sigmoid gating, [div+clamp norm], [scale], routed glu + 2-3 mmid, mul, adds, shared

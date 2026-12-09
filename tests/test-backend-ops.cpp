@@ -9627,6 +9627,55 @@ enum MoeGatingFunc {
     GATING_FUNC_SQRT_SOFTPLUS,
 };
 
+// The Qwen4 hyper-connection mixer of one decode token exactly as build_hc_mix()/build_hc_combine() build it (fused hc_pre/hc_post
+// ops, merged down_inject matmul, views of the scaled result), chained over n_layers. CUDA turns the mixer into ONE launch
+// (hc-mix-decode.cu); the combine reads `inject` through a view of the mixer's scaled matmul, so both results are checked.
+struct test_hc_mix_decode : public test_case {
+    const ggml_type t_di, t_up;
+    const int64_t n_embd, n_lo;
+    const int n_layers;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "HC_MIX_DECODE"; }
+    bool run_whole_graph() override { return true; }
+    std::string vars() override { return VARS_TO_STR5(t_di, t_up, n_embd, n_lo, n_layers); }
+    double max_nmse_err() override { return 5e-4; }
+    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 0; }
+
+    test_hc_mix_decode(ggml_type t_di = GGML_TYPE_Q8_0, ggml_type t_up = GGML_TYPE_Q8_0, int64_t n_embd = 512, int64_t n_lo = 64, int n_layers = 2)
+        : t_di(t_di), t_up(t_up), n_embd(n_embd), n_lo(n_lo), n_layers(n_layers) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t hc = 4;
+        const int64_t hc_dim = hc * n_embd;
+        ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, 1);
+        ggml_set_name(res, "x");
+        for (int l = 0; l < n_layers; ++l) {
+            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, res, 1e-6f), w_norm);
+            ggml_tensor * xn2 = ggml_reshape_2d(ctx, xn, hc_dim, 1);
+            ggml_tensor * lo_inject = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, t_di, hc_dim, n_lo + hc), xn2);
+            lo_inject = ggml_scale(ctx, lo_inject, 1.0f / hc);
+            ggml_tensor * lo     = ggml_view_2d(ctx, lo_inject, n_lo, 1, lo_inject->nb[1], 0);
+            ggml_tensor * inject = ggml_view_2d(ctx, lo_inject, hc, 1, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+            lo = ggml_silu(ctx, lo);
+            ggml_tensor * gate = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, t_up, n_lo, hc_dim), lo);
+            ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn2, n_embd, hc, 1), ggml_reshape_3d(ctx, gate, n_embd, hc, 1), 1.0f / hc);
+            // a block output of the right shape stands in for attention / MoE
+            ggml_tensor * blk = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_embd), mixed);
+            ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+            res = ggml_dsv4_hc_post(ctx, blk, res, w, nullptr);
+        }
+        ggml_set_name(res, "out");
+        return res;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -0.1f, 0.1f);
+        }
+    }
+};
+
 // One decode-token MoE FFN block exactly as llm_graph_context::build_moe_ffn() + the shared expert of qwen4exp/qwen3next
 // build it (router, softmax, top-k, norm, scale, routed gate/up/SwiGLU/down, weighted adds, shared expert with its sigmoid gate),
 // chained over n_layers independent weight sets so a perf run streams more than the 32 MB MALL (as a real token does).
@@ -16730,6 +16779,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // single-launch HC mixer (Qwen4 hc == 4): Q8_0 as in the UD files, plus K-quant up, plus the Qwen4 shape
+    test_cases.emplace_back(new test_hc_mix_decode(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 512, 64));
+    test_cases.emplace_back(new test_hc_mix_decode(GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, 512, 256));
+    test_cases.emplace_back(new test_hc_mix_decode(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048, 256));
+    test_cases.emplace_back(new test_hc_mix_decode(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 2048, 256));
     // single-launch MoE FFN decode block: types as in the Qwen4 UD files (Q4_K/Q5_K/Q6_K experts, Q8_0 shared), merged and split gate/up
     for (ggml_type tgu : {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0}) {
         for (ggml_type td : {GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q4_0}) {
@@ -16936,6 +16990,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    test_cases.emplace_back(new test_hc_mix_decode(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048, 256, 20));  // 20 mixers, Qwen4 shape
     // MoE FFN decode block, Qwen4-35B-A3B shape, 6 distinct layers (>32 MB of experts touched per pass, no MALL residency)
     test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 2048, 512, 256, 8, false, true, 2.5f, 6));
     test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q6_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 256, 8, false, true, 2.5f, 6));
