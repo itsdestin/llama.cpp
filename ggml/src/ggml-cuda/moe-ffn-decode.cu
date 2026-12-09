@@ -415,7 +415,8 @@ static bool mfd_try_region(const ggml_cgraph * g, const std::unordered_map<const
 // Used by graph_optimize too (to keep the shared-expert second stream away from a block this kernel owns) and
 // before buffers are allocated, so it must not depend on tensor->data being assigned.
 int ggml_cuda_match_moe_ffn_decode(const ggml_cgraph * cgraph, int i, int cc, ggml_cuda_moe_ffn_decode_args * out) {
-    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_MOE_FFN_DECODE"); return !e || atoi(e) != 0; }();
+    // WHY: OFF unless =1. The grid barrier hung the GPU once (r3-barrier.md); a region kernel must never run unless asked for.
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_MOE_FFN_DECODE"); return e && atoi(e) != 0; }();
     const ggml_tensor * rt = cgraph->nodes[i];
     if (!enabled || !GGML_CUDA_CC_IS_RDNA3_5(cc) || rt->op != GGML_OP_MUL_MAT || rt->src[0]->type != GGML_TYPE_F32 ||
             rt->ne[1] != 1 || rt->ne[0] < 8 || rt->ne[0] > 256) {

@@ -180,7 +180,8 @@ static bool hcm_try_region(const ggml_cgraph * g, const std::unordered_map<const
 }
 
 int ggml_cuda_match_hc_mix_decode(const ggml_cgraph * g, int i, int cc, ggml_cuda_hc_mix_decode_args * out) {
-    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_HC_MIX_DECODE"); return !e || atoi(e) != 0; }();
+    // WHY: OFF unless =1. The grid barrier hung the GPU once (r3-barrier.md); a region kernel must never run unless asked for.
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_HC_MIX_DECODE"); return e && atoi(e) != 0; }();
     const ggml_tensor * rms = g->nodes[i];
     if (!enabled || !GGML_CUDA_CC_IS_RDNA3_5(cc) || rms->op != GGML_OP_RMS_NORM || rms->type != GGML_TYPE_F32 || rms->ne[1] != HCM_HC || rms->ne[2] != 1) {
         return -1;
