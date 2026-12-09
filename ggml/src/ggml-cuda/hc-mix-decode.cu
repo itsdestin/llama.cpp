@@ -15,7 +15,7 @@
 #define HCM_HC     4
 
 struct hcm_dev {
-    const float * x; const float * wn; float * mixed; float * lo_inject; float * part; unsigned * bar;
+    const float * x; const float * wn; float * mixed; float * lo_inject; float * part; mfd_bar bar;
     const char * wdi; const char * wup; size_t rdi, rup;
     int tdi, tup, n_embd, n_lo;
     float eps, s1, pre_scale;
@@ -62,7 +62,7 @@ static __global__ void hc_mix_decode_kernel(const hcm_dev p) {
             }
         }
     }
-    mfd_grid_sync(p.bar);
+    if (!mfd_grid_sync(p.bar)) { return; }
 
     // ---- phase B
     const auto row_sum = [&](int row) {
@@ -119,9 +119,7 @@ static void hcm_run(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix_deco
     p.wdi = a.w_di; p.wup = a.w_up; p.rdi = a.r_di; p.rup = a.r_up; p.tdi = a.t_di; p.tup = a.t_up;
     p.n_embd = a.n_embd; p.n_lo = a.n_lo; p.eps = a.eps; p.s1 = a.s1; p.pre_scale = a.pre_scale;
     const size_t smem = (size_t) hc_dim / QK8_1 * sizeof(block_q8_1);
-    int occ = 1;
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, hc_mix_decode_kernel, MFD_THREADS, smem));
-    const int grid = std::max(1, std::min(MFD_BLOCKS, occ * ggml_cuda_info().devices[ctx.device].nsm));
+    const int grid = mfd_grid(ctx.device, hc_mix_decode_kernel, smem);
     hc_mix_decode_kernel<<<grid, MFD_THREADS, smem, ctx.stream()>>>(p);
     CUDA_CHECK(cudaGetLastError());
 }

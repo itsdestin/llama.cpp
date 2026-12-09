@@ -5,6 +5,7 @@
 #include "vecdotq.cuh"
 #include "ggml-impl.h"
 
+#include <cstdlib>
 #include <unordered_map>
 #include <vector>
 
@@ -18,25 +19,17 @@
 #define MFD_GROUP   4      // routed slots processed together (ILP); more slots loop over groups (8 spilled 500 B/lane of registers)
 
 
-// sense-reversing barrier on a zero-initialised pair of words that returns to its initial state each time.
-// Release: __threadfence by every thread before arriving; acquire: __threadfence after leaving (drops stale L0 lines).
-static __device__ __forceinline__ void mfd_grid_sync(unsigned * bar) {
-    const unsigned nblocks = gridDim.x;
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const unsigned gen = __hip_atomic_load(bar + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-        if (__hip_atomic_fetch_add(bar, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == nblocks - 1) {
-            __hip_atomic_store(bar, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_fetch_add(bar + 1, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        } else {
-            while (__hip_atomic_load(bar + 1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) == gen) {
-                __builtin_amdgcn_s_sleep(1);
-            }
-        }
-    }
-    __syncthreads();
-    __threadfence();
+#include "region-barrier.cuh"
+
+// Grid size that is guaranteed co-resident: at most MFD_BLOCKS_PER_SM (default 1) blocks per multiprocessor, never more
+// than the occupancy query says fit, and a kernel that does not fit even once is refused loudly instead of launched.
+template <typename K>
+static int mfd_grid(int device, K kernel, size_t smem) {
+    int occ = 0;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, MFD_THREADS, smem));
+    if (occ < 1) { GGML_ABORT("fused region kernel does not fit on one multiprocessor (smem %zu); refusing to launch a grid barrier kernel", smem); }
+    static const int per = [] { const char * e = getenv("GGML_CUDA_REGION_BLOCKS_PER_SM"); const int v = e ? atoi(e) : 1; return v < 1 ? 1 : v; }();
+    return std::max(1, std::min(MFD_BLOCKS, std::min(per, occ) * ggml_cuda_info().devices[device].nsm));
 }
 
 // acc[s][r] += dot(row r of slot s, y[s]) per lane (caller reduces over the warp). Same lane mapping as MMVQ.
@@ -115,8 +108,9 @@ static const ggml_tensor * mfd_strip(const ggml_tensor * t) {
 
 
 // barrier words (zero-initialised once at backend init, shared by all regions: only one region runs at a time per stream)
-unsigned * ggml_cuda_region_barrier(int device);
-void       ggml_cuda_region_init(int device);
+mfd_bar ggml_cuda_region_barrier(int device);  // also aborts if an earlier region kernel gave up at a barrier
+void     ggml_cuda_region_check(int device);
+void     ggml_cuda_region_init(int device);
 
 // Region closure shared by every matcher. `idx` maps the nodes of [lo, hi] to their graph index. Marks the producers of `hi`
 // inside the span and returns true iff: the anchor node `lo` is a producer, every unmarked node in the span is a view, and no

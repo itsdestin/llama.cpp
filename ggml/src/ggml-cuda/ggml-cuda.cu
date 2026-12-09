@@ -3117,6 +3117,7 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+    ggml_cuda_region_check(cuda_ctx->device);  // a region kernel that gave up at its grid barrier must not pass silently
 
     GGML_UNUSED(backend);
 }

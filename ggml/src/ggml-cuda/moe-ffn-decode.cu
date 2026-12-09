@@ -28,7 +28,7 @@ struct mfd_dev {
     int tg, tu, td, tsg, tsu, tsd;
     int n_embd, n_ff, n_ff_sh, n_expert, n_used, hs;  // hs = h slot stride (floats)
     bool sigmoid_gate, norm_w, has_shared; float w_scale;
-    float * logits; float * h; unsigned * bar;
+    float * logits; float * h; mfd_bar bar;
 };
 
 __launch_bounds__(MFD_THREADS, 1)
@@ -56,7 +56,7 @@ static __global__ void moe_ffn_decode_kernel(const mfd_dev p) {
             p.logits[row] = s;
         }
     }
-    mfd_grid_sync(p.bar);
+    if (!mfd_grid_sync(p.bar)) { return; }
 
     // ---- phase B: gating, top-k, weights (redundantly in every block: 256 floats, cheaper than a barrier)
     if (warp == 0) {
@@ -140,7 +140,7 @@ static __global__ void moe_ffn_decode_kernel(const mfd_dev p) {
             }
         }
     }
-    mfd_grid_sync(p.bar);
+    if (!mfd_grid_sync(p.bar)) { return; }
 
     // ---- phase C: down projections, weighted sum in fixed slot order
     block_q8_1 * yh = smem_y;  // reuse the smem region (x is no longer needed)
@@ -193,6 +193,8 @@ static __global__ void moe_ffn_decode_kernel(const mfd_dev p) {
 // Allocated at backend init (ggml_cuda_region_init) so no cudaMalloc happens during graph capture;
 // the lazy path below only exists as a safety net.
 static unsigned * g_mfd_bar[GGML_CUDA_MAX_DEVICES] = {};
+static unsigned * g_mfd_err_host[GGML_CUDA_MAX_DEVICES] = {};  // mapped pinned: the kernel writes, the host polls without a sync
+static unsigned * g_mfd_err_dev[GGML_CUDA_MAX_DEVICES] = {};
 static std::mutex g_mfd_mu;
 
 void ggml_cuda_region_init(int device) {
@@ -201,12 +203,23 @@ void ggml_cuda_region_init(int device) {
         ggml_cuda_set_device(device);
         CUDA_CHECK(cudaMalloc(&g_mfd_bar[device], 256));
         CUDA_CHECK(cudaMemset(g_mfd_bar[device], 0, 256));
+        CUDA_CHECK(cudaHostAlloc((void **) &g_mfd_err_host[device], 64, cudaHostAllocMapped));
+        *(volatile unsigned *) g_mfd_err_host[device] = 0;
+        CUDA_CHECK(cudaHostGetDevicePointer((void **) &g_mfd_err_dev[device], g_mfd_err_host[device], 0));
     }
 }
 
-unsigned * ggml_cuda_region_barrier(int device) {
+void ggml_cuda_region_check(int device) {
+    if (g_mfd_err_host[device] && *(volatile unsigned *) g_mfd_err_host[device] != 0) {
+        GGML_ABORT("fused region kernel gave up waiting at a grid barrier (a block of the grid was never scheduled or "
+                   "the barrier state is corrupt). Output is invalid. Re-run with GGML_CUDA_MOE_FFN_DECODE=0 GGML_CUDA_HC_MIX_DECODE=0");
+    }
+}
+
+mfd_bar ggml_cuda_region_barrier(int device) {
     ggml_cuda_region_init(device);
-    return g_mfd_bar[device];
+    ggml_cuda_region_check(device);
+    return { g_mfd_bar[device], g_mfd_err_dev[device] };
 }
 
 bool ggml_cuda_moe_ffn_decode_supported(const ggml_cuda_moe_ffn_decode_args & a, int cc) {
@@ -250,11 +263,9 @@ void ggml_cuda_moe_ffn_decode(ggml_backend_cuda_context & ctx, const ggml_cuda_m
     // smem holds x as q8_1 first, then (reused) h of every slot as q8_1
     const size_t blocks = std::max<size_t>(a.n_embd / QK8_1, (size_t) (a.n_used + sh) * hs / QK8_1);
     const size_t smem   = blocks * sizeof(block_q8_1);
-    // The software barrier needs EVERY block resident at once. Occupancy (registers/LDS decide it) times the number of
-    // WGPs bounds the grid, so a register-hungry build shrinks the grid instead of deadlocking.
-    int occ = 1;
-    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, moe_ffn_decode_kernel, MFD_THREADS, smem));
-    const int grid = std::max(1, std::min(MFD_BLOCKS, occ * ggml_cuda_info().devices[ctx.device].nsm));
+    // The software barrier needs EVERY block resident at once: mfd_grid never exceeds one block per multiprocessor
+    // unless asked, and the barrier wait is bounded (mfd_grid_sync), so a wrong estimate aborts instead of hanging.
+    const int grid = mfd_grid(ctx.device, moe_ffn_decode_kernel, smem);
     moe_ffn_decode_kernel<<<grid, MFD_THREADS, smem, stream>>>(p);
     CUDA_CHECK(cudaGetLastError());
 }
