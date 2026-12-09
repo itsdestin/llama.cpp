@@ -218,11 +218,12 @@ static void ew_norm_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_ew_p
     const ggml_cuda_ew_operand & x = p.step[0].t;
     const int64_t ncols = p.ne[0];
     const int64_t nrows = p.ne[1]*p.ne[2]*p.ne[3];
-    GGML_ASSERT(x.s[0] == 1 && ncols > 0 && nrows <= std::numeric_limits<int>::max() && nrows*ncols <= std::numeric_limits<uint32_t>::max());
+    // (ncols == 1 has stride 0 in dim 0: the scalar path reads through the strides, only the vector path needs them to be 1)
+    GGML_ASSERT(ncols > 0 && nrows <= std::numeric_limits<int>::max() && nrows*ncols <= std::numeric_limits<uint32_t>::max());
 
     // 16 byte loads of x for the RMS sum (F32/BF16, aligned, rows of up to 4096 float4), the block size by the number of float4 as before
     const size_t ts = ggml_type_size(x.type);
-    const bool vec = p.norm == GGML_OP_RMS_NORM && !p.has_pre && ncols % 4 == 0 && ncols/4 <= 4096 && (x.type == GGML_TYPE_F32 || x.type == GGML_TYPE_BF16) &&
+    const bool vec = p.norm == GGML_OP_RMS_NORM && !p.has_pre && x.s[0] == 1 && ncols % 4 == 0 && ncols/4 <= 4096 && (x.type == GGML_TYPE_F32 || x.type == GGML_TYPE_BF16) &&
         (uintptr_t) x.data % 16 == 0 && x.s[1]*ts % 16 == 0 && x.s[2]*ts % 16 == 0 && x.s[3]*ts % 16 == 0;
     int bs = ncols < 1024 ? 256 : 1024;
     if (vec) {
