@@ -245,6 +245,12 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
 
 // Host function: returns the max batch size for the current arch+type at runtime.
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+    // GGML_CUDA_MMID_MMVQ_MAX=<n>: use the MMVQ MoE kernel up to n tokens on every GPU/type (A/B of the table, which was tuned on gfx1100/RDNA3;
+    // a speculative verify of 5..8 rows otherwise leaves MMVQ for the tile MMQ, which re-reads each expert's weights per 8-row tile)
+    static const int ov = getenv("GGML_CUDA_MMID_MMVQ_MAX") ? std::min(atoi(getenv("GGML_CUDA_MMID_MMVQ_MAX")), MMVQ_MAX_BATCH_SIZE) : 0;
+    if (ov > 0) {
+        return ov;
+    }
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         cc = ggml_cuda_highest_compiled_arch(cc);

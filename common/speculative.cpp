@@ -354,6 +354,17 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
         batch.clear();
 
+        if (adapt_row_ms > 0.0f) {
+            if (adapt_row_ms == 1.0f) { adapt_row_ms = 6.0f; } // LLAMA_SPEC_ADAPT=1: default ~ 3 ms draft step + 3 ms verify row
+            const int64_t now = ggml_time_us();
+            if (adapt_t_us > 0 && adapt_toks > 0 && now > adapt_t_us) {
+                const double tpm = (double) adapt_toks / ((now - adapt_t_us) / 1000.0);
+                adapt_tpm = adapt_tpm > 0.0 ? 0.8*adapt_tpm + 0.2*tpm : tpm;
+            }
+            adapt_t_us = now;
+            adapt_toks = 0;
+        }
+
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
@@ -1963,6 +1974,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // per seq: product of the draft top-1 probabilities so far, see --spec-draft-p-chain
     std::vector<float> chain_p;
 
+    // LLAMA_SPEC_ADAPT=<ms>: cost-aware draft length. One more drafted token costs ~row_ms (its draft step plus one more verify row)
+    // and is worth chain_p tokens, so it pays only while chain_p / row_ms > tokens per ms the loop achieves now (EMA over rounds).
+    // Replaces a hand-tuned p-chain with one that tightens when decoding is fast and loosens when it is slow (e.g. at depth).
+    float   adapt_row_ms = getenv("LLAMA_SPEC_ADAPT") ? (float) atof(getenv("LLAMA_SPEC_ADAPT")) : 0.0f;
+    double  adapt_tpm    = 0.0;   // EMA of generated tokens per ms
+    int64_t adapt_t_us   = 0;     // time of the previous draft() call
+    int64_t adapt_toks   = 0;     // tokens generated (accepted + 1 per accept call) since then
+
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
@@ -2346,7 +2365,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // the product of the top-1 probabilities, not its own; stopping on the product lets n_max be large
                 // (long drafts on easy text) without paying verify rows and draft steps for unlikely tails
                 chain_p[seq_id] *= cur_p->data[0].p;
-                if (cur_p->data[0].p < params.p_min || (params.p_chain > 0.0f && chain_p[seq_id] < params.p_chain)) {
+                const float p_stop = std::max(params.p_chain, (float) (adapt_row_ms * adapt_tpm)); // adapt_tpm is 0 until the first round is timed
+                if (cur_p->data[0].p < params.p_min || (p_stop > 0.0f && chain_p[seq_id] < p_stop)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2423,6 +2443,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
+        adapt_toks += (int64_t) n_accepted + 1;
 
         const int32_t n_rows = verify_h_rows[seq_id];
         if (n_rows <= 0) {
@@ -3472,6 +3493,17 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     if (impls.empty()) {
         SPC_TRC("%s", "no implementations specified for speculative decoding\n");
         return nullptr;
+    }
+
+    // LLAMA_SPEC_LOOKUP_FIRST=1: n-gram drafters before model drafters. The first implementation that returns a draft wins, so with a
+    // model drafter listed first the lookup is never reached; this is Gufo's order (copy from the context when a long match exists,
+    // else the draft head). Tune the match with --spec-ngram-mod-n-match / -n-min / -n-max.
+    if (getenv("LLAMA_SPEC_LOOKUP_FIRST")) {
+        std::stable_partition(impls.begin(), impls.end(), [](const auto & impl) {
+            return impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD || impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE ||
+                   impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE || impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K ||
+                   impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V;
+        });
     }
 
     // the n-gram drafters ignore p_min, and DSpark uses it as the cutoff of its confidence head
