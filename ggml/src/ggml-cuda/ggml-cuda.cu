@@ -5202,6 +5202,7 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
         GGML_LOG_ERROR("%s: failed to allocate context\n", __func__);
         return nullptr;
     }
+    ggml_cuda_moe_ffn_decode_init(device);  // barrier words for the fused MoE FFN decode kernel (no allocation during graph capture)
 
     ggml_backend_t cuda_backend = new ggml_backend {
         /* .guid    = */ ggml_backend_cuda_guid(),

@@ -33,3 +33,4 @@ void ggml_cuda_moe_ffn_decode(ggml_backend_cuda_context & ctx, const ggml_cuda_m
 
 int ggml_cuda_try_fuse_moe_ffn_decode(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i);
 int ggml_cuda_match_moe_ffn_decode(const ggml_cgraph * cgraph, int i, int cc, ggml_cuda_moe_ffn_decode_args * out);
+void ggml_cuda_moe_ffn_decode_init(int device);  // call at backend init, outside any graph capture

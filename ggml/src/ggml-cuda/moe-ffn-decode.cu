@@ -268,16 +268,24 @@ static __global__ void moe_ffn_decode_kernel(const mfd_dev p) {
     }
 }
 
-// the barrier words live for the whole process; they are zeroed once and every use leaves them zeroed again
-static unsigned * mfd_barrier(int device) {
-    static unsigned * bufs[GGML_CUDA_MAX_DEVICES] = {};
-    static std::mutex mu;
-    std::lock_guard<std::mutex> lock(mu);
-    if (!bufs[device]) {
-        CUDA_CHECK(cudaMalloc(&bufs[device], 256));
-        CUDA_CHECK(cudaMemset(bufs[device], 0, 256));
+// The barrier words live for the whole process; they are zeroed once and every use leaves them zeroed again.
+// Allocated at backend init (ggml_cuda_moe_ffn_decode_init) so no cudaMalloc happens during graph capture;
+// the lazy path below only exists as a safety net.
+static unsigned * g_mfd_bar[GGML_CUDA_MAX_DEVICES] = {};
+static std::mutex g_mfd_mu;
+
+void ggml_cuda_moe_ffn_decode_init(int device) {
+    std::lock_guard<std::mutex> lock(g_mfd_mu);
+    if (!g_mfd_bar[device] && GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[device].cc)) {
+        ggml_cuda_set_device(device);
+        CUDA_CHECK(cudaMalloc(&g_mfd_bar[device], 256));
+        CUDA_CHECK(cudaMemset(g_mfd_bar[device], 0, 256));
     }
-    return bufs[device];
+}
+
+static unsigned * mfd_barrier(int device) {
+    ggml_cuda_moe_ffn_decode_init(device);
+    return g_mfd_bar[device];
 }
 
 static int mfd_qk_ok(int type, int n) { return n % ((type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0) ? 32 : 256) == 0; }
