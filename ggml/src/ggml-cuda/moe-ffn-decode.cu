@@ -37,6 +37,7 @@ static __global__ void moe_ffn_decode_kernel(const mfd_dev p) {
     __shared__ int   sid[MFD_GROUP * 4];
     __shared__ float sw[MFD_GROUP * 4 + 1];  // routed weights, then the shared-expert weight
 
+    if (mfd_poisoned(p.bar)) { return; }  // WHY (hangreview H2): never enter a barrier whose words an earlier timeout left dirty
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int nw   = gridDim.x * MFD_WARPS;

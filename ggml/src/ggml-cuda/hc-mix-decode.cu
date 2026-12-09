@@ -26,6 +26,7 @@ static __global__ void hc_mix_decode_kernel(const hcm_dev p) {
     extern __shared__ block_q8_1 smem_y[];
     __shared__ float rr[HCM_HC];
 
+    if (mfd_poisoned(p.bar)) { return; }  // WHY (hangreview H2): never enter a barrier whose words an earlier timeout left dirty
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int nw = gridDim.x * MFD_WARPS, gw = warp * gridDim.x + blockIdx.x;
     const int ne = p.n_embd, hc_dim = HCM_HC * p.n_embd, n_rows = p.n_lo + HCM_HC;
@@ -106,7 +107,7 @@ static __global__ void hc_mix_decode_kernel(const hcm_dev p) {
 static bool hcm_supported(const ggml_cuda_hc_mix_decode_args & a, int cc) {
     const int hc_dim = a.hc * a.n_embd;
     return GGML_CUDA_CC_IS_RDNA3_5(cc) && a.hc == HCM_HC && a.n_embd % 128 == 0 && (a.n_lo + a.hc) % MFD_RD == 0 && a.n_embd % MFD_RD == 0 &&
-           a.n_lo % 32 == 0 && hc_dim % (HCM_CHUNKS * 256) == 0 && mfd_type_ok(a.t_di) && mfd_type_ok(a.t_up) &&
+           a.n_lo % 32 == 0 && a.n_lo <= hc_dim /* WHY (hangreview): phase B reuses the hc_dim-sized LDS for lo; larger n_lo would write past it */ && hc_dim % (HCM_CHUNKS * 256) == 0 && mfd_type_ok(a.t_di) && mfd_type_ok(a.t_up) &&
            mfd_qk_ok(a.t_di, hc_dim / HCM_CHUNKS) && mfd_qk_ok(a.t_up, a.n_lo) &&
            (uintptr_t) a.x % 16 == 0 && hc_dim / QK8_1 * sizeof(block_q8_1) <= 32768;
 }
