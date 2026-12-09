@@ -354,16 +354,6 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
         batch.clear();
 
-        if (adapt_row_ms > 0.0f) {
-            if (adapt_row_ms == 1.0f) { adapt_row_ms = 6.0f; } // LLAMA_SPEC_ADAPT=1: default ~ 3 ms draft step + 3 ms verify row
-            const int64_t now = ggml_time_us();
-            if (adapt_t_us > 0 && adapt_toks > 0 && now > adapt_t_us) {
-                const double tpm = (double) adapt_toks / ((now - adapt_t_us) / 1000.0);
-                adapt_tpm = adapt_tpm > 0.0 ? 0.8*adapt_tpm + 0.2*tpm : tpm;
-            }
-            adapt_t_us = now;
-            adapt_toks = 0;
-        }
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
@@ -2269,6 +2259,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto & ctx_dft = params.ctx_dft;
 
         batch.clear();
+
+        if (adapt_row_ms > 0.0f) {
+            if (adapt_row_ms == 1.0f) { adapt_row_ms = 6.0f; } // LLAMA_SPEC_ADAPT=1: default ~ 3 ms draft step + 3 ms verify row
+            const int64_t now = ggml_time_us();
+            if (adapt_t_us > 0 && adapt_toks > 0 && now > adapt_t_us) {
+                const double tpm = (double) adapt_toks / ((now - adapt_t_us) / 1000.0);
+                adapt_tpm = adapt_tpm > 0.0 ? 0.8*adapt_tpm + 0.2*tpm : tpm;
+            }
+            adapt_t_us = now;
+            adapt_toks = 0;
+        }
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
