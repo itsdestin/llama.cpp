@@ -291,6 +291,22 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
+        // WHY (AMD-Ecosystem PR #224, MIT): each thread keeps one KQ row of the tile, row tid. For f16/bf16 K, load the mask value
+        // for that row ahead of the K loads and apply softcap, mask and max after the dot products, so there are no branches or
+        // mask loads between the K loads. Quantized/f8 K keep the per-row code. rdna35-max: not for the indexed-bias path, which
+        // builds its own scores below.
+        constexpr bool kq_restructure = !bias_indexed && (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16);
+        float KQ_mask[ncols];
+        if constexpr (kq_restructure) {
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                KQ_mask[j] = 0.0f;
+                if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
+                    KQ_mask[j] = slope*__half2float(maskh[j*ne11 + tid]);
+                }
+            }
+        }
+
 #pragma unroll
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
@@ -301,11 +317,13 @@ static __global__ void flash_attn_ext_vec(
                 float sum = vec_dot_KQ(K_row, Q_reg[j], Q_i32[j], Q_ds[j]);
                 sum = warp_reduce_sum<nthreads_KQ>(sum);
 
-                if (use_logit_softcap) {
-                    sum = logit_softcap*tanhf(sum);
+                if constexpr (!kq_restructure) {
+                    if (use_logit_softcap) {
+                        sum = logit_softcap*tanhf(sum);
+                    }
                 }
 
-                if constexpr (!bias_indexed) {
+                if constexpr (!bias_indexed && !kq_restructure) {
                     if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
                         sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
                     }
@@ -319,6 +337,17 @@ static __global__ void flash_attn_ext_vec(
             }
         }
 
+        if constexpr (kq_restructure) {
+#pragma unroll
+            for (int j = 0; j < ncols; ++j) {
+                if (use_logit_softcap) {
+                    KQ_reg[j] = logit_softcap*tanhf(KQ_reg[j]);
+                }
+                KQ_reg[j] += KQ_mask[j];
+                KQ_max_new[j] = fmaxf(KQ_max_new[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
+            }
+        }
+
 #pragma unroll
         for (int j = 0; j < ncols; ++j) {
             if constexpr (bias_indexed) {
@@ -328,7 +357,7 @@ static __global__ void flash_attn_ext_vec(
                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
             }
 #pragma unroll
-            for (int offset = bias_indexed ? 1 : nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
+            for (int offset = (bias_indexed || kq_restructure) ? 1 : nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], ggml_cuda_shfl_xor(KQ_max_new[j], offset, WARP_SIZE));
             }
             const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new[j]);
