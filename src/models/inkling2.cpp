@@ -373,10 +373,23 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        ggml_tensor * rel_bias = ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        ggml_tensor * bias;
+        if (n_tokens >= 64) {
+            // WHY: the bias is [bins, heads, tokens] f32 (50 MB per layer pass at 512 tokens) and a separate SUB for the
+            // sink read and wrote all of it again (51 ms per 512-token chunk on gfx1151). One extra k entry (a column of
+            // ones in the bias table times -sink in Rcur) lets the GEMM that writes it subtract the sink for free.
+            // Decode keeps the two-op form: the extra small nodes would cost more launches than they save.
+            ggml_tensor * ones = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, rel_bias->ne[1]), 1.0f);
+            rel_bias = ggml_concat(ctx0, rel_bias, ones, 0);
+            Rcur     = ggml_concat(ctx0, Rcur, ggml_reshape_3d(ctx0, ggml_scale(ctx0, sinks, -1.0f), 1, n_head, n_tokens), 0);
+            bias     = ggml_mul_mat(ctx0, rel_bias, Rcur);
+        } else {
+            bias = ggml_mul_mat(ctx0, rel_bias, Rcur);
+            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        }
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];
