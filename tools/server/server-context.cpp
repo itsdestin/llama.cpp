@@ -3951,28 +3951,6 @@ private:
             if (g_sp.on) { g_sp.t_draft += g_sp.lap(); g_sp.n_rounds++; for (auto * sl : drafting) g_sp.n_draft_tok += sl->spec_draft.size(); }
         }
 
-        // LLAMA_SPEC_PAD="2,4,8": round every verify batch up to one of these widths by repeating the last drafted token. The target verifies
-        // every token, so filler can only be accepted if the target would have produced it anyway; the point is that a verify batch then has
-        // one of a few fixed shapes, so the compute graph is reused (and the HIP graph replayed) instead of rebuilt when an adaptive draft
-        // length changes the width every round. Costs the extra verify rows; pays only if a rebuild costs more than they do.
-        static const std::vector<int> pad_widths = [] {
-            std::vector<int> w; const char * e = getenv("LLAMA_SPEC_PAD");
-            for (const char * c = e; c && *c; ) { w.push_back(atoi(c)); while (*c && *c != ',') ++c; if (*c) ++c; }
-            return w;
-        }();
-        if (!pad_widths.empty()) {
-            iterate(drafting, [&](server_slot & slot) {
-                auto & d = slot.spec_draft;
-                if (d.empty() || !slot.spec_draft_q.empty()) { return; } // sampled drafts carry per-token candidates: leave them alone
-                for (int w : pad_widths) {
-                    if ((int) d.size() + 1 <= w) {
-                        if (w - 1 <= slot.get_n_draft_max()) { d.resize(w - 1, d.back()); }
-                        break;
-                    }
-                }
-            });
-        }
-
         // make checkpoints if needed
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;

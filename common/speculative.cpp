@@ -200,6 +200,34 @@ struct common_speculative_impl {
     int64_t t_draft_us  = 0; // total time spent in generating drafts in this implementation in microseconds.
     int64_t t_accept_us = 0; // total time spent in accumulation of this implementation in microseconds.
 
+    // LLAMA_SPEC_ADAPT=<ms> (1 = 6): cost-aware draft length, one mechanism for every drafter.
+    // One more drafted token costs about row_ms (its draft work plus one more verify row) and is worth the chance that the whole draft up to it
+    // is accepted, so it pays while chain >= row_ms * tokens-per-ms (the speed the loop reaches now, an EMA over rounds).
+    // chain = product of pos_acc[0..i]: pos_acc[i] is the running chance that draft token i is accepted GIVEN that tokens 0..i-1 were,
+    // learned per drafter from the verify results, so it is calibrated (a head's own probabilities are not: they were 0.41 accepted at ~0.8 confidence).
+    struct adapt_state {
+        float   row_ms = 0.0f;
+        double  tpm    = 0.0;   // tokens per ms
+        int64_t t_us   = 0;     // time of the previous draft round
+        int64_t toks   = 0;     // tokens generated since then
+    };
+    adapt_state *      adapt = nullptr;                       // shared, owned by common_speculative
+    std::vector<float> pos_acc = std::vector<float>(64, 0.6f);
+
+    // the longest draft worth making, <= n
+    int adapt_len(int n) const {
+        if (!adapt || adapt->row_ms <= 0.0f || adapt->tpm <= 0.0) {
+            return n;
+        }
+        const float thr = (float) (adapt->row_ms * adapt->tpm);
+        float chain = 1.0f;
+        int   k = 0;
+        while (k < n && k < (int) pos_acc.size() && chain * pos_acc[k] >= thr) {
+            chain *= pos_acc[k++];
+        }
+        return k;
+    }
+
     common_speculative_impl(common_speculative_type type, uint32_t n_seq, int32_t n_max) : type(type), n_seq(n_seq), n_max(n_max) {}
 
     virtual ~common_speculative_impl() = default;
@@ -1964,14 +1992,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // per seq: product of the draft top-1 probabilities so far, see --spec-draft-p-chain
     std::vector<float> chain_p;
 
-    // LLAMA_SPEC_ADAPT=<ms>: cost-aware draft length. One more drafted token costs ~row_ms (its draft step plus one more verify row)
-    // and is worth chain_p tokens, so it pays only while chain_p / row_ms > tokens per ms the loop achieves now (EMA over rounds).
-    // Replaces a hand-tuned p-chain with one that tightens when decoding is fast and loosens when it is slow (e.g. at depth).
-    float   adapt_row_ms = getenv("LLAMA_SPEC_ADAPT") ? (float) atof(getenv("LLAMA_SPEC_ADAPT")) : 0.0f;
-    double  adapt_tpm    = 0.0;   // EMA of generated tokens per ms
-    int64_t adapt_t_us   = 0;     // time of the previous draft() call
-    int64_t adapt_toks   = 0;     // tokens generated (accepted + 1 per accept call) since then
-
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
@@ -2260,16 +2280,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         batch.clear();
 
-        if (adapt_row_ms > 0.0f) {
-            if (adapt_row_ms == 1.0f) { adapt_row_ms = 6.0f; } // LLAMA_SPEC_ADAPT=1: default ~ 3 ms draft step + 3 ms verify row
-            const int64_t now = ggml_time_us();
-            if (adapt_t_us > 0 && adapt_toks > 0 && now > adapt_t_us) {
-                const double tpm = (double) adapt_toks / ((now - adapt_t_us) / 1000.0);
-                adapt_tpm = adapt_tpm > 0.0 ? 0.8*adapt_tpm + 0.2*tpm : tpm;
-            }
-            adapt_t_us = now;
-            adapt_toks = 0;
-        }
+        // LLAMA_SPEC_ADAPT: the draft length the learned acceptance can pay for (n_max when off)
+        const int n_lim = adapt_len(params.n_max);
 
         // keep track of which sequences are still drafting
         int n_drafting = 0;
@@ -2366,8 +2378,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // the product of the top-1 probabilities, not its own; stopping on the product lets n_max be large
                 // (long drafts on easy text) without paying verify rows and draft steps for unlikely tails
                 chain_p[seq_id] *= cur_p->data[0].p;
-                const float p_stop = std::max(params.p_chain, (float) (adapt_row_ms * adapt_tpm)); // adapt_tpm is 0 until the first round is timed
-                if (cur_p->data[0].p < params.p_min || (p_stop > 0.0f && chain_p[seq_id] < p_stop)) {
+                if (cur_p->data[0].p < params.p_min || (params.p_chain > 0.0f && chain_p[seq_id] < params.p_chain)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2387,7 +2398,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
                 // WHY dp.n_max: the caller truncates longer drafts afterwards (common_speculative_draft), so
                 // drafting past it only spends draft steps on tokens that are thrown away
-                if (params.n_max <= (int) result.size() || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
+                if (n_lim <= (int) result.size() || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2444,8 +2455,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
         }
-        adapt_toks += (int64_t) n_accepted + 1;
-
         const int32_t n_rows = verify_h_rows[seq_id];
         if (n_rows <= 0) {
             return;
@@ -2921,15 +2930,7 @@ struct common_speculative {
 
     std::vector<double> synth_probs;
 
-    // LLAMA_SPEC_ADAPT, block drafters (DFlash family, n-gram): a draft arrives at full length in one pass, so the length is cut afterwards.
-    // pos_acc[i] = running chance that draft token i is accepted GIVEN that tokens 0..i-1 were; a token is kept while the chance that
-    // the whole draft up to it is accepted (product) is at least row_ms * tokens/ms, i.e. while its expected gain beats one more verify row.
-    // MTP does the same inside its own loop with the head's real probabilities.
-    float   adapt_row_ms = 0.0f;
-    double  adapt_tpm    = 0.0;
-    int64_t adapt_t_us   = 0;
-    int64_t adapt_toks   = 0;
-    std::vector<float>    pos_acc  = std::vector<float>(64, 0.6f);
+    common_speculative_impl::adapt_state adapt;
     std::vector<uint16_t> n_drafted = std::vector<uint16_t>(64, 0); // per seq: length of the last draft that was handed out
 };
 
@@ -3544,8 +3545,11 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
     });
-    if (const char * e = getenv("LLAMA_SPEC_ADAPT")) { // see the pos_acc comment in struct common_speculative; 1 = default 6 ms
-        result->adapt_row_ms = atof(e) == 1.0 ? 6.0f : (float) atof(e);
+    if (const char * e = getenv("LLAMA_SPEC_ADAPT")) {
+        result->adapt.row_ms = atof(e) == 1.0 ? 6.0f : (float) atof(e);
+    }
+    for (auto & impl : result->impls) {
+        impl->adapt = &result->adapt;
     }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
@@ -3642,14 +3646,15 @@ void common_speculative_draft(common_speculative * spec) {
         }
     }
 
-    if (spec->adapt_row_ms > 0.0f) {
+    if (spec->adapt.row_ms > 0.0f) {
+        auto & ad = spec->adapt;
         const int64_t now = ggml_time_us();
-        if (spec->adapt_t_us > 0 && spec->adapt_toks > 0 && now > spec->adapt_t_us) {
-            const double tpm = (double) spec->adapt_toks / ((now - spec->adapt_t_us) / 1000.0);
-            spec->adapt_tpm = spec->adapt_tpm > 0.0 ? 0.8*spec->adapt_tpm + 0.2*tpm : tpm;
+        if (ad.t_us > 0 && ad.toks > 0 && now > ad.t_us) {
+            const double tpm = (double) ad.toks / ((now - ad.t_us) / 1000.0);
+            ad.tpm = ad.tpm > 0.0 ? 0.8*ad.tpm + 0.2*tpm : tpm;
         }
-        spec->adapt_t_us = now;
-        spec->adapt_toks = 0;
+        ad.t_us = now;
+        ad.toks = 0;
     }
 
     for (auto & impl : spec->impls) {
@@ -3670,6 +3675,14 @@ void common_speculative_draft(common_speculative * spec) {
 
             auto & result = *dp.result;
 
+            // block drafters (and lookups) return a full-length draft in one go: cut it to what the learned acceptance pays for;
+            // nothing worth drafting = no draft from this implementation, so the next one gets its turn
+            if (spec->adapt.row_ms > 0.0f && !result.empty() && impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
+                const size_t keep = impl->adapt_len((int) result.size());
+                result.resize(keep);
+                if (dp.result_q && !dp.result_q->empty()) { dp.result_q->resize(keep); }
+            }
+
             // a new draft has been sampled
             if (dp.drafting && !result.empty()) {
                 dp.drafting = false;
@@ -3683,21 +3696,6 @@ void common_speculative_draft(common_speculative * spec) {
                         if (dp.result_q && !dp.result_q->empty()) {
                             dp.result_q->resize(dp.n_max);
                         }
-                    }
-                }
-
-                if (spec->adapt_row_ms > 0.0f && !result.empty() && impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP) {
-                    const float thr = (float) (spec->adapt_row_ms * spec->adapt_tpm);
-                    float chain = 1.0f;
-                    size_t keep = 0;
-                    while (keep < result.size() && keep < spec->pos_acc.size()) {
-                        chain *= spec->pos_acc[keep];
-                        if (chain < thr) { break; }
-                        keep++;
-                    }
-                    if (keep < result.size()) {
-                        result.resize(keep);
-                        if (dp.result_q && !dp.result_q->empty()) { dp.result_q->resize(keep); }
                     }
                 }
 
@@ -3739,11 +3737,13 @@ void common_speculative_draft(common_speculative * spec) {
 void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, uint16_t n_accepted) {
     common_speculative_impl * impl = spec->impl_last[seq_id];
 
-    if (spec->adapt_row_ms > 0.0f) {
-        spec->adapt_toks += (int64_t) n_accepted + 1;
-        const size_t n = std::min<size_t>(spec->n_drafted[seq_id], spec->pos_acc.size());
-        for (size_t i = 0; i < n && i <= n_accepted; ++i) { // token i was reached iff tokens 0..i-1 were accepted
-            spec->pos_acc[i] = 0.9f*spec->pos_acc[i] + 0.1f*(i < n_accepted ? 1.0f : 0.0f);
+    if (spec->adapt.row_ms > 0.0f) {
+        spec->adapt.toks += (int64_t) n_accepted + 1;
+        if (impl) {
+            const size_t n = std::min<size_t>(spec->n_drafted[seq_id], impl->pos_acc.size());
+            for (size_t i = 0; i < n && i <= n_accepted; ++i) { // token i was reached iff tokens 0..i-1 were accepted
+                impl->pos_acc[i] = 0.9f*impl->pos_acc[i] + 0.1f*(i < n_accepted ? 1.0f : 0.0f);
+            }
         }
     }
 
