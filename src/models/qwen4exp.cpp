@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -677,7 +678,24 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // WHY: a draft step reads the whole output matrix (about 80% of its bytes: 248k rows x n_embd) to score every
+    // token, but drafts only need the common ones. Score the first rows (Qwen's ids run roughly most to least
+    // frequent), pad the rest with a very low logit so the logits keep their n_vocab shape. The target still
+    // verifies every token, so output is unchanged; only drafts of rare tokens are lost. LLAMA_MTP_HEAD_ROWS=0 turns it off.
+    static const int64_t head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 98304;
+    const int64_t n_out_rows = model.output->ne[1];
+    if (head_rows > 0 && head_rows < n_out_rows) {
+        // rows are contiguous, so a leading-rows view is a valid smaller matrix of any type
+        ggml_tensor * out_head = ggml_view_2d(ctx0, model.output, model.output->ne[0], head_rows, model.output->nb[1], 0);
+        cur = build_lora_mm(out_head, cur);
+        // pad adds zeros: shift up before and down after so the padded tail lands at -pad_shift (real top logits are far above)
+        const float pad_shift = 256.0f;
+        cur = ggml_scale_bias(ctx0, cur, 1.0f, pad_shift);
+        cur = ggml_pad(ctx0, cur, (int) (n_out_rows - head_rows), 0, 0, 0);
+        cur = ggml_scale_bias(ctx0, cur, 1.0f, -pad_shift);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
