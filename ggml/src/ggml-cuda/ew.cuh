@@ -44,9 +44,10 @@ struct ggml_cuda_ew_program {
     float                eps  = 0.0f;
     bool                 has_pre = false;     // the norm reads x * pre (the per-column weight in front of an L2_NORM)
     ggml_cuda_ew_operand pre;
-    // the q8_1 of the final value (what MMVQ reads: one column per (i2, i3) of ne0*ne1 values, n_pad/QK8_1 blocks), dst is
-    // written too when write_dst
+    // the q8_1 of the final value (what MMVQ reads: columns of q8_k consecutive values of the dense output, n_pad/QK8_1 blocks each),
+    // dst is written too when write_dst
     void *               q8        = nullptr;
+    int64_t              q8_k      = 0;
     int64_t              q8_n_pad  = 0;
     bool                 write_dst = true;
 };
@@ -254,4 +255,12 @@ static __device__ __forceinline__ void ew_store_q8_1(block_q8_1 * y, const int64
     if (iqs == 0) {
         y[ib].ds = make_half2(d, d * sum);
     }
+}
+
+// the q8_1 of output element i (linear index into the dense output): both kernels store it through this one function; all 32 lanes
+// of the warp holding a block must call it
+static __device__ __forceinline__ void ew_store_q8_1_at(const ggml_cuda_ew_program & p, const uint32_t i, const float v) {
+    const uint32_t col = i / (uint32_t) p.q8_k;
+    const uint32_t e   = i - col*(uint32_t) p.q8_k;
+    ew_store_q8_1((block_q8_1 *) p.q8, (int64_t) col*(p.q8_n_pad/QK8_1) + e/QK8_1, (int) (e % QK8_1), v);
 }

@@ -2632,16 +2632,76 @@ static int ggml_cuda_ew_extend(const ggml_cgraph * cgraph, int * idx, ggml_op * 
     return n;
 }
 
+// The q8_1 tail shared by the kernels that own an ew program (chain, row norm). Where the nodes idx[0..n) end in an MMVQ matmul (through
+// reshapes) the kernel also writes the q8_1 that matmul reads, and the matmul skips its own quantize_q8_1 launch. The f32 result is written
+// too if anything else reads it (write_ok; without it such a chain stays unfused). Returns the nodes consumed from idx[0], 0 if it does not apply.
+static int ggml_cuda_try_ew_q8_1(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int * idx, const ggml_op * ops, const int n,
+        const int lead, void (*launch)(ggml_backend_cuda_context &, const ggml_cuda_ew_program &), const bool write_ok) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    const ggml_tensor * out = cgraph->nodes[idx[n - 1]];
+    const int m = ggml_cuda_next_real_node(cgraph, idx[n - 1]);
+    if (!ggml_cuda_quant_fusion_enabled(cc) || m < 0 || cgraph->nodes[m]->op != GGML_OP_MUL_MAT || out->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    // MUL_MAT(w, [RESHAPE...](out))
+    ggml_tensor *       mm   = cgraph->nodes[m];
+    const ggml_tensor * src1 = mm->src[1];
+    int     qidx[GGML_CUDA_EW_MAX_STEPS + 6];
+    ggml_op qops[GGML_CUDA_EW_MAX_STEPS + 6];
+    int     nq = n;
+    std::copy(idx, idx + n, qidx);
+    std::copy(ops, ops + n, qops);
+    // the reshapes between out and the matmul, in graph order
+    int  rs[4];
+    int  nr = 0;
+    bool ok = true;
+    for (const ggml_tensor * s = src1; s != out && ok; s = s->src[0]) {
+        const int v = s->op == GGML_OP_RESHAPE && s->src[0] && nr < 4 ? ggml_cuda_node_idx(cgraph, s, idx[n - 1] + 1, m) : -1;
+        ok = v >= 0;
+        if (ok) { rs[nr++] = v; }
+    }
+    std::sort(rs, rs + nr);
+    for (int r = 0; ok && r < nr; ++r) { qidx[nq] = rs[r]; qops[nq++] = GGML_OP_RESHAPE; }
+    qidx[nq] = m;
+    qops[nq++] = GGML_OP_MUL_MAT;
+
+    // the q8_1 columns are K values of out's memory in order (K = src1->ne[0]); ew_store_q8_1 needs the 32 values of a block in one warp
+    const int64_t ncols = out->ne[0];
+    if (!ok || ggml_nelements(src1) != ggml_nelements(out) || src1->data != out->data || !ggml_is_contiguous(out) || ncols % QK8_1 != 0 ||
+            !ggml_cuda_mmvq_reads_plain_q8_1(mm, cc)) {
+        return 0;
+    }
+    // out is only written if something besides the matmul reads it
+    const int outs_w[2] = { idx[n - 1], m };
+    const bool write = !ggml_can_fuse_subgraph_ext(cgraph, qidx, nq, qops, &outs_w[1], 1);
+    ggml_cuda_ew_program p;
+    p.write_dst = write;
+    if ((write && !write_ok) || (write && !ggml_can_fuse_subgraph_ext(cgraph, qidx, nq, qops, outs_w, 2)) || !ggml_cuda_ew_build(cgraph, idx, n, lead, p)) {
+        return 0;
+    }
+    const int64_t n_pad = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    ggml_cuda_pool_alloc<char> q8_1(cuda_ctx->pool(), src1->ne[1] * n_pad / QK8_1 * sizeof(block_q8_1));
+    p.q8       = q8_1.get();
+    p.q8_k     = src1->ne[0];
+    p.q8_n_pad = n_pad;
+    launch(*cuda_ctx, p);
+    ggml_cuda_mmvq_with_q8_1(*cuda_ctx, mm, q8_1.get());
+    return m - idx[0];
+}
+
 static int ggml_cuda_try_fuse_ew_chain(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     int     idx[GGML_CUDA_EW_MAX_STEPS] = { i };
     ggml_op ops[GGML_CUDA_EW_MAX_STEPS] = { cgraph->nodes[i]->op };
     if (!ggml_cuda_ew_arity(cgraph->nodes[i])) {
         return 0;
     }
-    // the longest prefix whose intermediates have no reader outside it
-    for (int n = ggml_cuda_ew_extend(cgraph, idx, ops, 1, 0); n >= 2; --n) {
+    // the longest prefix whose intermediates have no reader outside it; a single node only if it feeds a matmul as q8_1
+    for (int n = ggml_cuda_ew_extend(cgraph, idx, ops, 1, 0); n >= 1; --n) {
+        if (const int skip = ggml_cuda_try_ew_q8_1(cuda_ctx, cgraph, idx, ops, n, 0, ggml_cuda_op_ew_chain, false)) {
+            return skip;
+        }
         ggml_cuda_ew_program p;
-        if (ggml_can_fuse_subgraph_ext(cgraph, idx, n, ops, &idx[n - 1], 1) && ggml_cuda_ew_build(cgraph, idx, n, 0, p)) {
+        if (n >= 2 && ggml_can_fuse_subgraph_ext(cgraph, idx, n, ops, &idx[n - 1], 1) && ggml_cuda_ew_build(cgraph, idx, n, 0, p)) {
             ggml_cuda_op_ew_chain(*cuda_ctx, p);
             return idx[n - 1] - i;
         }
@@ -2654,7 +2714,6 @@ static int ggml_cuda_try_fuse_ew_chain(ggml_backend_cuda_context * cuda_ctx, ggm
 // MMVQ matmul (through reshapes) the kernel writes the q8_1 that matmul reads instead of a launch of quantize_q8_1, and the
 // f32 result too if anything else reads it.
 static int ggml_cuda_try_fuse_row_norm(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
     int     idx[GGML_CUDA_EW_MAX_STEPS + 3];
     ggml_op ops[GGML_CUDA_EW_MAX_STEPS + 3];
     int     lead = 1;
@@ -2672,49 +2731,8 @@ static int ggml_cuda_try_fuse_row_norm(ggml_backend_cuda_context * cuda_ctx, ggm
     const int n_all = ggml_cuda_ew_extend(cgraph, idx, ops, lead, lead);
 
     for (int n = n_all; n > lead; --n) {
-        const ggml_tensor * out = cgraph->nodes[idx[n - 1]];
-        // the q8_1 of the result for the matmul after it: MUL_MAT(w, [RESHAPE...](out))
-        const int m = ggml_cuda_next_real_node(cgraph, idx[n - 1]);
-        if (ggml_cuda_quant_fusion_enabled(cc) && m >= 0 && cgraph->nodes[m]->op == GGML_OP_MUL_MAT && out->type == GGML_TYPE_F32) {
-            ggml_tensor * mm   = cgraph->nodes[m];
-            const ggml_tensor * src1 = mm->src[1];
-            int     qidx[GGML_CUDA_EW_MAX_STEPS + 6];
-            ggml_op qops[GGML_CUDA_EW_MAX_STEPS + 6];
-            int     nq = n;
-            std::copy(idx, idx + n, qidx);
-            std::copy(ops, ops + n, qops);
-            // the reshapes between out and the matmul, in graph order
-            int  rs[4];
-            int  nr = 0;
-            bool ok = true;
-            for (const ggml_tensor * s = src1; s != out && ok; s = s->src[0]) {
-                const int v = s->op == GGML_OP_RESHAPE && s->src[0] && nr < 4 ? ggml_cuda_node_idx(cgraph, s, idx[n - 1] + 1, m) : -1;
-                ok = v >= 0;
-                if (ok) { rs[nr++] = v; }
-            }
-            std::sort(rs, rs + nr);
-            for (int r = 0; ok && r < nr; ++r) { qidx[nq] = rs[r]; qops[nq++] = GGML_OP_RESHAPE; }
-            qidx[nq] = m;
-            qops[nq++] = GGML_OP_MUL_MAT;
-
-            const int64_t ncols = out->ne[0];
-            if (ok && src1->ne[0] == ncols*out->ne[1] && src1->ne[1] == out->ne[2]*out->ne[3] && src1->data == out->data &&
-                    ggml_is_contiguous(out) && ncols % QK8_1 == 0 && ggml_cuda_mmvq_reads_plain_q8_1(mm, cc)) {
-                // out is only written if something besides the matmul reads it
-                const int outs_w[2] = { idx[n - 1], m };
-                const bool write = !ggml_can_fuse_subgraph_ext(cgraph, qidx, nq, qops, &outs_w[1], 1);
-                ggml_cuda_ew_program p;
-                p.write_dst = write;
-                if ((!write || ggml_can_fuse_subgraph_ext(cgraph, qidx, nq, qops, outs_w, 2)) && ggml_cuda_ew_build(cgraph, idx, n, lead, p)) {
-                    const int64_t n_pad = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
-                    ggml_cuda_pool_alloc<char> q8_1(cuda_ctx->pool(), src1->ne[1] * n_pad / QK8_1 * sizeof(block_q8_1));
-                    p.q8       = q8_1.get();
-                    p.q8_n_pad = n_pad;
-                    ggml_cuda_op_ew_norm(*cuda_ctx, p);
-                    ggml_cuda_mmvq_with_q8_1(*cuda_ctx, mm, q8_1.get());
-                    return m - i;
-                }
-            }
+        if (const int skip = ggml_cuda_try_ew_q8_1(cuda_ctx, cgraph, idx, ops, n, lead, ggml_cuda_op_ew_norm, true)) {
+            return skip;
         }
 
         ggml_cuda_ew_program p;

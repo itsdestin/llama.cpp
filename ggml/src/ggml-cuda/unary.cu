@@ -615,7 +615,7 @@ static __global__ void ew_chain_kernel(const ggml_cuda_ew_program p, const uint3
     ggml_cuda_pdl_lc();
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= k) {
-        return;
+        return; // with a q8_1 output k is a multiple of 32 (a warp is in or out as a whole)
     }
     ggml_cuda_pdl_sync();
 
@@ -630,7 +630,12 @@ static __global__ void ew_chain_kernel(const ggml_cuda_ew_program p, const uint3
         x = ew_apply(p.step[s], x, i, c);
     }
     // every operand is read above, so a dense output may alias a dense input
-    ew_write(p.dst, i, c, x);
+    if (p.write_dst) {
+        ew_write(p.dst, i, c, x);
+    }
+    if (p.q8) {
+        ew_store_q8_1_at(p, i, x);
+    }
 }
 
 template <int N>

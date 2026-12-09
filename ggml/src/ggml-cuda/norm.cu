@@ -201,8 +201,7 @@ static __global__ void ew_norm_kernel(const ggml_cuda_ew_program p, const uint3 
             ew_write(p.dst, i, c, v);
         }
         if (p.q8) {
-            const int64_t e = (int64_t) d1.y*ncols + col; // index within the column of the (channel, sample)
-            ew_store_q8_1((block_q8_1 *) p.q8, (int64_t) (d2.x*p.ne[2] + d2.y)*(p.q8_n_pad/QK8_1) + e/QK8_1, (int) (e % QK8_1), v);
+            ew_store_q8_1_at(p, i, v);
         }
     }
 }
@@ -225,11 +224,11 @@ static void ew_norm_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_ew_p
     const size_t ts = ggml_type_size(x.type);
     const bool vec = p.norm == GGML_OP_RMS_NORM && !p.has_pre && x.s[0] == 1 && ncols % 4 == 0 && ncols/4 <= 4096 && (x.type == GGML_TYPE_F32 || x.type == GGML_TYPE_BF16) &&
         (uintptr_t) x.data % 16 == 0 && x.s[1]*ts % 16 == 0 && x.s[2]*ts % 16 == 0 && x.s[3]*ts % 16 == 0;
-    int bs = ncols < 1024 ? 256 : 1024;
-    if (vec) {
-        const int n4 = ncols/4;
-        bs = n4 <= 32 ? 32 : n4 <= 128 ? 128 : n4 <= 256 ? 256 : n4 <= 512 ? 512 : 1024;
-    }
+    // WHY: the block size follows the row length on every path (the scalar path used 256 threads for any row under 1024, but the
+    // l2_norm / l2_clip kernels it replaced ran one warp for rows under 1024: Inkling's 128-wide head norms paid a block reduction
+    // (shared memory + barrier) per launch, about 300 launches per decoded token)
+    const int n4 = (ncols + 3)/4;
+    const int bs = n4 <= 32 ? 32 : n4 <= 128 ? 128 : n4 <= 256 ? 256 : n4 <= 512 ? 512 : 1024;
     GGML_ASSERT(!p.q8 || ncols % QK8_1 == 0);
 
     const ggml_cuda_kernel_launch_params launch_params((dim3) nrows, bs, 0, ctx.stream());
