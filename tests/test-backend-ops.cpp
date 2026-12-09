@@ -3937,6 +3937,71 @@ struct test_scale : public test_case {
     }
 };
 
+// generic elementwise chains (CUDA/HIP: one launch per run of consecutive elementwise nodes)
+struct test_ew_chain : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const std::string kind; // "mixed": every op kind and operand order; "views": MoE-style sum of strided views; "bcast": broadcast first operand
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "EW_CHAIN";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override {
+        return type == GGML_TYPE_F32 ? 1e-7 : 5e-5; // the fused chain does not round its intermediates to f16
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, ne, kind);
+    }
+
+    test_ew_chain(ggml_type type = GGML_TYPE_F32, std::array<int64_t, 4> ne = {64, 5, 3, 2}, std::string kind = "mixed")
+        : type(type), ne(ne), kind(std::move(kind)) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto make = [&](const char * name, std::array<int64_t, 4> n) {
+            ggml_tensor * t = ggml_new_tensor(ctx, type, 4, n.data());
+            ggml_set_name(t, name);
+            return t;
+        };
+        if (kind == "views") {
+            // ne[1] experts of [ne0, 1, ne2, ne3]: the summation of the MoE experts, each a strided view
+            ggml_tensor * base = make("experts", ne);
+            ggml_tensor * out  = nullptr;
+            for (int64_t e = 0; e < ne[1]; ++e) {
+                ggml_tensor * v = ggml_view_4d(ctx, base, ne[0], 1, ne[2], ne[3], base->nb[1], base->nb[2], base->nb[3], e*base->nb[1]);
+                out = out ? ggml_add(ctx, out, v) : v;
+            }
+            out = ggml_cont(ctx, out); // a lone view must still be a node
+            ggml_set_name(out, "out");
+            return out;
+        }
+        if (kind == "bcast") {
+            ggml_tensor * g = make("g", { 1, ne[1], ne[2], ne[3] });
+            ggml_tensor * x = make("x", ne);
+            ggml_tensor * r = make("r", ne);
+            ggml_tensor * out = ggml_add(ctx, r, ggml_mul(ctx, x, ggml_softplus(ctx, ggml_scale_bias(ctx, g, 2.0f, 0.5f))));
+            ggml_set_name(out, "out");
+            return out;
+        }
+        ggml_tensor * a = make("a", ne);
+        ggml_tensor * g = make("g", { ne[0], 1, 1, 1 });
+        ggml_tensor * r = make("r", ne);
+        ggml_tensor * w = make("w", { 1, ne[1], 1, 1 });
+        ggml_tensor * t = ggml_silu(ctx, ggml_scale_bias(ctx, a, 0.5f, 0.1f));
+        t = ggml_mul(ctx, t, g);                         // broadcast second operand
+        t = ggml_sub(ctx, r, t);                         // the chain enters through src[1]
+        t = ggml_clamp(ctx, t, 0.5f, 2.0f);
+        t = ggml_div(ctx, w, ggml_mul(ctx, t, w));       // x / (x*w)
+        t = ggml_sqrt(ctx, ggml_sqr(ctx, ggml_add(ctx, ggml_exp(ctx, t), ggml_sigmoid(ctx, a))));
+        ggml_set_name(t, "out");
+        return t;
+    }
+};
+
 // GGML_OP_SCALE + GGML_UNARY_OP_TANH + GGML_OP_SCALE
 struct test_softcap : public test_case {
     const ggml_type type;
@@ -12895,6 +12960,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_GELU,       type, { 256, 16, 1, 1 }, 0.25f, 0.0f, 1.0f, 0.0f, "glu_guard"));
     }
     test_cases.emplace_back(new test_unary_scale_fusion(GGML_UNARY_OP_SIGMOID, GGML_TYPE_F32, { 256, 16, 1, 1 }, 0.25f, 0.0f, 2.0f, 0.0f, "lower"));
+
+    // generic elementwise chains
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        test_cases.emplace_back(new test_ew_chain(type, { 64, 5, 3, 2 }, "mixed"));
+        test_cases.emplace_back(new test_ew_chain(type, { 37, 7, 1, 1 }, "mixed"));
+        test_cases.emplace_back(new test_ew_chain(type, { 2048, 1, 1, 1 }, "mixed"));
+        test_cases.emplace_back(new test_ew_chain(type, { 256, 8, 4, 1 }, "views"));
+        test_cases.emplace_back(new test_ew_chain(type, { 33, 2, 3, 1 }, "views"));
+        test_cases.emplace_back(new test_ew_chain(type, { 128, 9, 1, 1 }, "views"));
+        test_cases.emplace_back(new test_ew_chain(type, { 2048, 4, 2, 1 }, "bcast"));
+    }
 
     // SNAKE activation fusion: x + sin(a*x)^2 * inv_b
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {

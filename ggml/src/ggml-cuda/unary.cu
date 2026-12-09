@@ -1,5 +1,6 @@
 #include "unary.cuh"
 #include "convert.cuh"
+#include <limits>
 
 static __device__ __forceinline__ float op_abs(float x) {
     return fabsf(x);
@@ -63,11 +64,6 @@ static __device__ __forceinline__ float op_exp(float x) {
 
 static __device__ __forceinline__ float op_sqr(float x) {
     return x * x;
-}
-
-static __device__ __forceinline__ float op_relu_sqr(float x) {
-    const float r = fmaxf(x, 0.0f);
-    return r * r;
 }
 
 static __device__ __forceinline__ float op_sqrt(float x) {
@@ -718,79 +714,96 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     }
 }
 
-/* fused unary + mul */
+/* generic elementwise chain, see ggml_cuda_ew_program (unary.cuh) */
 
-template <float (*op)(float)>
-static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
-    // unary_node: UNARY op applied to unary_node->src[0]
-    // mul_node:   MUL(a, b) where one of a/b is unary_node
-    // Output goes to mul_node->data
-
-    const ggml_tensor * unary_src = unary_node->src[0];  // input to the unary op
-    const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
-
-    GGML_ASSERT(ggml_is_contiguous_1(unary_src));
-    GGML_ASSERT(unary_src->nb[0] == ggml_element_size(unary_src));
-    GGML_ASSERT(ggml_is_contiguous_1(other_src));
-    GGML_ASSERT(other_src->nb[0] == ggml_element_size(other_src));
-    GGML_ASSERT(ggml_are_same_shape(unary_src, other_src));
-
-    GGML_ASSERT(unary_src->type == GGML_TYPE_F32 || unary_src->type == GGML_TYPE_F16 || unary_src->type == GGML_TYPE_BF16);
-    GGML_ASSERT(unary_src->type == other_src->type);
-    GGML_ASSERT(unary_src->type == mul_node->type);
-
-    cudaStream_t stream = ctx.stream();
-
-    const int64_t k  = ggml_nelements(mul_node);
-    const int64_t nc = unary_src->ne[0];
-    const int64_t unary_stride = unary_src->nb[1];
-    const int64_t other_stride = other_src->nb[1];
-
-    if (unary_src->type == GGML_TYPE_F16) {
-        unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,
-                             (half *) mul_node->data, k, nc,
-                             unary_stride / sizeof(half), other_stride / sizeof(half), stream);
-    } else if (unary_src->type == GGML_TYPE_BF16) {
-        unary_gated_cuda<op>((const nv_bfloat16 *) unary_src->data, (const nv_bfloat16 *) other_src->data,
-                             (nv_bfloat16 *) mul_node->data, k, nc,
-                             unary_stride / sizeof(nv_bfloat16), other_stride / sizeof(nv_bfloat16), stream);
-    } else {
-        unary_gated_cuda<op>((const float *) unary_src->data, (const float *) other_src->data,
-                             (float *) mul_node->data, k, nc,
-                             unary_stride / sizeof(float), other_stride / sizeof(float), stream);
+static __device__ __forceinline__ float ew_unary(const int fn, const float x) {
+    switch (fn) {
+#define X(e, f) case GGML_UNARY_OP_##e: return f(x);
+        GGML_CUDA_EW_UNARY_OPS(X)
+#undef X
+        default: return x;
     }
 }
 
-void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
-    switch (ggml_get_unary_op(unary_node)) {
-        case GGML_UNARY_OP_SILU:
-            ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node);
-            break;
-        case GGML_UNARY_OP_SIGMOID:
-            ggml_cuda_op_unary_mul_impl<op_sigmoid>(ctx, unary_node, mul_node);
-            break;
-        case GGML_UNARY_OP_SOFTPLUS:
-            ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node);
-            break;
-        default:
-            GGML_ABORT("Unsupported unary op for fused unary+mul");
+static __device__ __forceinline__ float ew_read(const ggml_cuda_ew_operand & o, const uint32_t i, const uint32_t (&c)[4]) {
+    const int64_t off = o.dense ? int64_t(i) : c[0]*o.s[0] + c[1]*o.s[1] + c[2]*o.s[2] + c[3]*o.s[3];
+    switch (o.type) {
+        case GGML_TYPE_F16:  return ggml_cuda_cast<float>(((const half *)        o.data)[off]);
+        case GGML_TYPE_BF16: return ggml_cuda_cast<float>(((const nv_bfloat16 *) o.data)[off]);
+        default:             return ((const float *) o.data)[off];
     }
 }
 
-/* fused relu + sqr */
-
-void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
-    const ggml_tensor * src = relu_node->src[0];
-    cudaStream_t stream = ctx.stream();
-
-    GGML_ASSERT(ggml_is_contiguous(src));
-    GGML_ASSERT(src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);
-    GGML_ASSERT(src->type == sqr_node->type);
-
-    const int k = ggml_nelements(src);
-    if (src->type == GGML_TYPE_F16) {
-        unary_cuda<op_relu_sqr>((const half *)src->data, (half *)sqr_node->data, k, stream);
-    } else {
-        unary_cuda<op_relu_sqr>((const float *)src->data, (float *)sqr_node->data, k, stream);
+// the separately rounded mul/add/sub of the unfused chain (no FMA contraction across nodes)
+static __device__ __forceinline__ float ew_apply(const ggml_cuda_ew_step & st, const float x, const uint32_t i, const uint32_t (&c)[4]) {
+    float y = 0.0f;
+    if (st.op == GGML_OP_ADD || st.op == GGML_OP_SUB || st.op == GGML_OP_MUL || st.op == GGML_OP_DIV) {
+        y = ew_read(st.t, i, c);
     }
+    switch (st.op) {
+        case GGML_OP_ADD:   return __fadd_rn(x, y);
+        case GGML_OP_SUB:   return st.swap ? __fsub_rn(y, x) : __fsub_rn(x, y);
+        case GGML_OP_MUL:   return __fmul_rn(x, y);
+        case GGML_OP_DIV:   return st.swap ? y / x : x / y;
+        case GGML_OP_SCALE: return st.a * x + st.b;
+        case GGML_OP_CLAMP: return fminf(fmaxf(x, st.a), st.b);
+        case GGML_OP_SQR:   return op_sqr(x);
+        case GGML_OP_SQRT:  return op_sqrt(x);
+        case GGML_OP_SIN:   return op_sin(x);
+        case GGML_OP_COS:   return op_cos(x);
+        case GGML_OP_LOG:   return op_log(x);
+        case GGML_OP_UNARY: return ew_unary(st.fn, x);
+        default:            return x;
+    }
+}
+
+// N is the step count, so the loop unrolls and the program is read at constant offsets of the kernel arguments
+template <int N>
+static __global__ void ew_chain_kernel(const ggml_cuda_ew_program p, const uint32_t k, const uint3 ne0, const uint3 ne1, const uint3 ne2) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    const uint2 d0 = fast_div_modulo(i,    ne0);
+    const uint2 d1 = fast_div_modulo(d0.x, ne1);
+    const uint2 d2 = fast_div_modulo(d1.x, ne2);
+    const uint32_t c[4] = { d0.y, d1.y, d2.y, d2.x };
+
+    float x = ew_read(p.step[0].t, i, c);
+#pragma unroll
+    for (int s = 1; s < N; ++s) {
+        x = ew_apply(p.step[s], x, i, c);
+    }
+
+    // every operand is read above, so a dense output may alias a dense input
+    const int64_t off = p.dst.dense ? int64_t(i) : c[0]*p.dst.s[0] + c[1]*p.dst.s[1] + c[2]*p.dst.s[2] + c[3]*p.dst.s[3];
+    switch (p.dst.type) {
+        case GGML_TYPE_F16:  ((half *)        p.dst.data)[off] = ggml_cuda_cast<half>(x);        break;
+        case GGML_TYPE_BF16: ((nv_bfloat16 *) p.dst.data)[off] = ggml_cuda_cast<nv_bfloat16>(x); break;
+        default:             ((float *)       p.dst.data)[off] = x;                              break;
+    }
+}
+
+template <int N>
+static void ew_chain_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_ew_program & p) {
+    if (p.n_steps != N) {
+        if constexpr (N < GGML_CUDA_EW_MAX_STEPS) {
+            ew_chain_launch<N + 1>(ctx, p);
+        }
+        return;
+    }
+    const int64_t k = p.ne[0]*p.ne[1]*p.ne[2]*p.ne[3];
+    GGML_ASSERT(k <= std::numeric_limits<uint32_t>::max());
+    const int num_blocks = (k + CUDA_SIGMOID_BLOCK_SIZE - 1) / CUDA_SIGMOID_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params((dim3) num_blocks, CUDA_SIGMOID_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(ew_chain_kernel<N>, launch_params, p, (uint32_t) k,
+        init_fastdiv_values(p.ne[0]), init_fastdiv_values(p.ne[1]), init_fastdiv_values(p.ne[2]));
+}
+
+void ggml_cuda_op_ew_chain(ggml_backend_cuda_context & ctx, const ggml_cuda_ew_program & p) {
+    GGML_ASSERT(p.n_steps >= 2);
+    ew_chain_launch<2>(ctx, p);
 }

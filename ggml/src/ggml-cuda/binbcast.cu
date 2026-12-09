@@ -1,10 +1,6 @@
 #include "binbcast.cuh"
 #include "convert.cuh"
 #include <cstdint>
-#include <utility>
-
-template<typename T, size_t>
-using type_for_index = T;
 
 static __device__ __forceinline__ float op_repeat(const float a, const float b) {
     return b;
@@ -30,8 +26,7 @@ static __device__ __forceinline__ float op_div(const float a, const float b) {
 template <float (*bin_op)(const float, const float),
           typename src0_t,
           typename src1_t,
-          typename dst_t,
-          typename... src1_ptrs>
+          typename dst_t>
 static __global__ void k_bin_bcast(const src0_t *         src0,
                                    const src1_t *         src1,
                                    dst_t *                dst,
@@ -54,8 +49,7 @@ static __global__ void k_bin_bcast(const src0_t *         src0,
                                    const uint32_t         s10,
                                    const uint32_t         s11,
                                    const uint32_t         s12,
-                                   const uint32_t         s13,
-                                   src1_ptrs... src1s) {
+                                   const uint32_t         s13) {
     ggml_cuda_pdl_lc();
     const uint32_t i0s = blockDim.x * blockIdx.x + threadIdx.x;
     const uint32_t i1  = (blockDim.y * blockIdx.y + threadIdx.y);
@@ -84,11 +78,7 @@ static __global__ void k_bin_bcast(const src0_t *         src0,
         const uint32_t i10 = fastmodulo(i0, ne10);
 
         float result = src0_row ? ggml_cuda_cast<float>(src0_row[size_t(i0)*s00]) : 0.0f;
-        if constexpr (sizeof...(src1_ptrs) > 0) {
-            result = (..., (result = bin_op(result, ggml_cuda_cast<float>(src1s[i_src1 + size_t(i10)*s10]))));
-        } else {
-            result = bin_op(result, ggml_cuda_cast<float>(src1[i_src1 + size_t(i10)*s10]));
-        }
+        result = bin_op(result, ggml_cuda_cast<float>(src1[i_src1 + size_t(i10)*s10]));
 
         dst_row[i0] = ggml_cuda_cast<dst_t>(result);
 
@@ -102,8 +92,7 @@ static __global__ void k_bin_bcast(const src0_t *         src0,
 template <float (*bin_op)(const float, const float),
           typename src0_t,
           typename src1_t,
-          typename dst_t,
-          typename... src1_ptrs>
+          typename dst_t>
 static __global__ void k_bin_bcast_unravel(const src0_t *         src0,
                                            const src1_t *         src1,
                                            dst_t *                dst,
@@ -128,8 +117,7 @@ static __global__ void k_bin_bcast_unravel(const src0_t *         src0,
                                            const uint32_t         s10,
                                            const uint32_t         s11,
                                            const uint32_t         s12,
-                                           const uint32_t         s13,
-                                           src1_ptrs... src1s) {
+                                           const uint32_t         s13) {
     const uint32_t i  = blockDim.x*blockIdx.x + threadIdx.x;
 
     const uint32_t i3 = fastdiv(i, prod_012);
@@ -156,19 +144,15 @@ static __global__ void k_bin_bcast_unravel(const src0_t *         src0,
 
     ggml_cuda_pdl_sync();
     float result = src0_row ? ggml_cuda_cast<float>(src0_row[size_t(i0)*s00]) : 0.0f;
-    if constexpr (sizeof...(src1_ptrs) > 0) {
-        result = (..., (result = bin_op(result, ggml_cuda_cast<float>(src1s[i_src1 + size_t(i10)*s10]))));
-    } else {
-        result = bin_op(result, ggml_cuda_cast<float>(src1[i_src1 + size_t(i10)*s10]));
-    }
+    result = bin_op(result, ggml_cuda_cast<float>(src1[i_src1 + size_t(i10)*s10]));
 
     dst_row[i0] = ggml_cuda_cast<dst_t>(result);
 }
 
-template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t, size_t... I>
-static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+template <float (*bin_op)(const float, const float), typename src0_t, typename src1_t, typename dst_t>
+static void launch_bin_bcast(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                                   const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
-                                  cudaStream_t stream, std::index_sequence<I...>) {
+                                  cudaStream_t stream) {
     GGML_TENSOR_BINARY_OP_LOCALS
 
     int nr0 = ne10 / ne0;
@@ -343,12 +327,12 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
 
             {
                 const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)block_num, block_size, 0, stream);
-                ggml_cuda_kernel_launch(k_bin_bcast_unravel<bin_op, src0_t, src1_t, dst_t, type_for_index<const src1_t *, I>...>, launch_params,
+                ggml_cuda_kernel_launch(k_bin_bcast_unravel<bin_op, src0_t, src1_t, dst_t>, launch_params,
                     src0_dd, src1_dd, dst_dd, ne0_fastdiv, ne1_fastdiv, ne2_fastdiv, ne3, prod_012, prod_01, ne10, ne11,
                     ne12, ne13,
                   /*s0,*/ s1,  s2,  s3,
                     s00, s01, s02, s03,
-                    s10, s11, s12, s13, (const src1_t *) dst->src[I + 1]->data...);
+                    s10, s11, s12, s13);
             }
         } else {
             GGML_ASSERT(int64_t(block_nums.x) * block_dims.x <= std::numeric_limits<uint32_t>::max());
@@ -358,11 +342,11 @@ static void launch_bin_bcast_pack(const ggml_tensor * src0, const ggml_tensor * 
             const uint3 ne3_fastdiv = init_fastdiv_values((uint32_t) ne3);
             {
                 const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-                ggml_cuda_kernel_launch(k_bin_bcast<bin_op, src0_t, src1_t, dst_t, type_for_index<const src1_t *, I>...>, launch_params,
+                ggml_cuda_kernel_launch(k_bin_bcast<bin_op, src0_t, src1_t, dst_t>, launch_params,
                     src0_dd, src1_dd, dst_dd, ne0, ne1, ne2, ne3_fastdiv, ne10, ne11, ne12, ne13,
                   /*s0,*/ s1, s2,  s3,
                     s00, s01, s02, s03,
-                    s10, s11, s12, s13, (const src1_t *) dst->src[I + 1]->data...);
+                    s10, s11, s12, s13);
             }
         }
     }
@@ -398,14 +382,13 @@ static __global__ void k_repeat_back(
     dst[tid3*ne2*ne1*ne0 + tid2*ne1*ne0 + tid1*ne0 + tid0] = sum;
 }
 
-template <float (*bin_op)(const float, const float), int n_fuse = 1>
+template <float (*bin_op)(const float, const float)>
 struct bin_bcast_cuda {
     template<typename src0_t, typename src1_t, typename dst_t>
     void operator()(const struct ggml_tensor * src0, const struct ggml_tensor * src1, struct ggml_tensor * dst,
             const src0_t * src0_dd, const src1_t * src1_dd, dst_t * dst_dd,
             cudaStream_t stream) {
-        launch_bin_bcast_pack<bin_op, src0_t, src1_t, dst_t>(
-            src0, src1, dst, src0_dd, src1_dd, dst_dd, stream, std::make_index_sequence<n_fuse>{});
+        launch_bin_bcast<bin_op, src0_t, src1_t, dst_t>(src0, src1, dst, src0_dd, src1_dd, dst_dd, stream);
     }
 };
 
@@ -448,7 +431,7 @@ static void ggml_cuda_op_bin_bcast(
 }
 
 void ggml_cuda_op_repeat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_repeat, 0>>(dst, dst->src[0], dst, nullptr, dst->src[0]->data, dst->data, ctx.stream());
+    ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_repeat>>(dst, dst->src[0], dst, nullptr, dst->src[0]->data, dst->data, ctx.stream());
 }
 
 void ggml_cuda_op_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -465,106 +448,6 @@ void ggml_cuda_op_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
 void ggml_cuda_op_div(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_div>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
-}
-
-template <float (*op)(const float, const float), int n_fuse>
-static void ggml_cuda_op_fused_binbcast_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    cudaStream_t stream = ctx.stream();
-
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-
-    if (src0->type == GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16 && dst->type == GGML_TYPE_F32) {
-        launch_bin_bcast_pack<op, float, float, float>(src0, src1, dst,
-            (const float *) src0->data, (const float *) src1->data, (float *) dst->data,
-            stream, std::make_index_sequence<n_fuse>{});
-    } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) {
-        launch_bin_bcast_pack<op, nv_bfloat16, nv_bfloat16, nv_bfloat16>(src0, src1, dst,
-            (const nv_bfloat16 *) src0->data, (const nv_bfloat16 *) src1->data, (nv_bfloat16 *) dst->data,
-            stream, std::make_index_sequence<n_fuse>{});
-    } else if (src0->type == GGML_TYPE_BF16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_BF16) {
-        launch_bin_bcast_pack<op, nv_bfloat16, float, nv_bfloat16>(src0, src1, dst,
-            (const nv_bfloat16 *) src0->data, (const float *) src1->data, (nv_bfloat16 *) dst->data,
-            stream, std::make_index_sequence<n_fuse>{});
-    } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F16) {
-        launch_bin_bcast_pack<op, half, half, half>(src0, src1, dst,
-            (const half *) src0->data, (const half *) src1->data, (half *) dst->data,
-            stream, std::make_index_sequence<n_fuse>{});
-    } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
-        launch_bin_bcast_pack<op, half, float, half>(src0, src1, dst,
-            (const half *) src0->data, (const float *) src1->data, (half *) dst->data,
-            stream, std::make_index_sequence<n_fuse>{});
-    } else if (src0->type == GGML_TYPE_F16 && dst->type == GGML_TYPE_F32) {
-        launch_bin_bcast_pack<op, half, float, float>(src0, src1, dst,
-            (const half *) src0->data, (const float *) src1->data, (float *) dst->data,
-            stream, std::make_index_sequence<n_fuse>{});
-    } else {
-        fprintf(stderr,
-                "%s: unsupported types for fusion: dst: %s, src0: %s, src1: %s\n",
-                __func__, ggml_type_name(dst->type), ggml_type_name(src0->type), ggml_type_name(src1->type));
-        GGML_ABORT("fatal error");
-    }
-}
-
-
-void ggml_cuda_op_fused_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int n_fuse) {
-    GGML_ASSERT(2 <= n_fuse && n_fuse <= 8);
-
-    switch (n_fuse) {
-        case 2:
-            ggml_cuda_op_fused_binbcast_impl<op_add, 2>(ctx, dst);
-            break;
-        case 3:
-            ggml_cuda_op_fused_binbcast_impl<op_add, 3>(ctx, dst);
-            break;
-        case 4:
-            ggml_cuda_op_fused_binbcast_impl<op_add, 4>(ctx, dst);
-            break;
-        case 5:
-            ggml_cuda_op_fused_binbcast_impl<op_add, 5>(ctx, dst);
-            break;
-        case 6:
-            ggml_cuda_op_fused_binbcast_impl<op_add, 6>(ctx, dst);
-            break;
-        case 7:
-            ggml_cuda_op_fused_binbcast_impl<op_add, 7>(ctx, dst);
-            break;
-        case 8:
-            ggml_cuda_op_fused_binbcast_impl<op_add, 8>(ctx, dst);
-            break;
-        default:
-            GGML_ASSERT(false && "Unsupported n_fuse value");
-    }
-}
-
-void ggml_cuda_op_fused_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst, int n_fuse) {
-    GGML_ASSERT(2 <= n_fuse && n_fuse <= 8);
-
-    switch (n_fuse) {
-        case 2:
-            ggml_cuda_op_fused_binbcast_impl<op_mul, 2>(ctx, dst);
-            break;
-        case 3:
-            ggml_cuda_op_fused_binbcast_impl<op_mul, 3>(ctx, dst);
-            break;
-        case 4:
-            ggml_cuda_op_fused_binbcast_impl<op_mul, 4>(ctx, dst);
-            break;
-        case 5:
-            ggml_cuda_op_fused_binbcast_impl<op_mul, 5>(ctx, dst);
-            break;
-        case 6:
-            ggml_cuda_op_fused_binbcast_impl<op_mul, 6>(ctx, dst);
-            break;
-        case 7:
-            ggml_cuda_op_fused_binbcast_impl<op_mul, 7>(ctx, dst);
-            break;
-        case 8:
-            ggml_cuda_op_fused_binbcast_impl<op_mul, 8>(ctx, dst);
-            break;
-        default:
-            GGML_ASSERT(false && "Unsupported n_fuse value");
-    }
 }
 
 void ggml_cuda_op_repeat_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
