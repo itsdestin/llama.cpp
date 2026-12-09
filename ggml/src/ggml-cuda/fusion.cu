@@ -2877,6 +2877,11 @@ static bool ggml_cuda_ew_build(const ggml_cgraph * cgraph, const int * idx, cons
 }
 
 static int ggml_cuda_try_fuse_ew_chain(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    // inside a stream-split region the chain could join nodes (and read tensors) of different streams; the horizon cap in the
+    // graph loop already keeps it from absorbing the join. Per-stream matching (same stream_mapping) would re-enable it there.
+    if (cuda_ctx->in_concurrent_region) {
+        return 0;
+    }
     int     idx[GGML_CUDA_EW_MAX_STEPS - 1];
     ggml_op ops[GGML_CUDA_EW_MAX_STEPS - 1];
     int     n = 0;

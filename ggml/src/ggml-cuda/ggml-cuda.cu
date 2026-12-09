@@ -3501,6 +3501,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (join_idx > i) {
                     cgraph->n_nodes = join_idx;
                 }
+                cuda_ctx->in_concurrent_region = is_concurrent_event_active;
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                 cgraph->n_nodes = saved_n_nodes;
 

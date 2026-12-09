@@ -1488,6 +1488,8 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+    // WHY: set by the graph loop; the nodes of a fork/join region run on several streams, so a fusion that merges nodes must not start inside one
+    bool in_concurrent_region = false;
 
 #ifdef USE_CUDA_GRAPH
     // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
