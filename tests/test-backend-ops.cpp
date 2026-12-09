@@ -9667,18 +9667,19 @@ struct test_moe_ffn_decode : public test_case {
     const bool merged, shared;
     const float w_scale;
     const int n_layers;
+    const bool sel_bias;
 
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_FFN_DECODE"; }
     bool run_whole_graph() override { return true; }
-    std::string vars() override { return VARS_TO_STR10(type_gu, type_down, type_sh, n_embd, n_ff, n_expert, n_used, merged, shared, n_layers); }
+    std::string vars() override { return VARS_TO_STR11(type_gu, type_down, type_sh, n_embd, n_ff, n_expert, n_used, merged, shared, n_layers, sel_bias); }
     double max_nmse_err() override { return 5e-4; }
     uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 0; }
 
     test_moe_ffn_decode(ggml_type type_gu = GGML_TYPE_Q4_K, ggml_type type_down = GGML_TYPE_Q6_K, ggml_type type_sh = GGML_TYPE_Q8_0,
             int64_t n_embd = 512, int64_t n_ff = 256, int64_t n_expert = 64, int64_t n_used = 8,
-            bool merged = false, bool shared = true, float w_scale = 2.5f, int n_layers = 1)
+            bool merged = false, bool shared = true, float w_scale = 2.5f, int n_layers = 1, bool sel_bias = false)
         : type_gu(type_gu), type_down(type_down), type_sh(type_sh), n_embd(n_embd), n_ff(n_ff), n_expert(n_expert), n_used(n_used),
-          merged(merged), shared(shared), w_scale(w_scale), n_layers(n_layers) {}
+          merged(merged), shared(shared), w_scale(w_scale), n_layers(n_layers), sel_bias(sel_bias) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * cur = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, 1);
@@ -9690,7 +9691,13 @@ struct test_moe_ffn_decode : public test_case {
             ggml_set_name(router, "router");
             ggml_tensor * logits  = ggml_mul_mat(ctx, router, x);
             ggml_tensor * probs   = ggml_soft_max(ctx, logits);
-            ggml_tensor * sel     = ggml_argsort_top_k(ctx, probs, n_used);
+            ggml_tensor * sel_in  = probs;
+            if (sel_bias) {  // DeepSeek/MiniMax exp_probs_b: experts are picked on probs + bias, weights come from probs; not fusable
+                ggml_tensor * bias = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_expert, 1);
+                ggml_set_name(bias, "sel_bias");
+                sel_in = ggml_add(ctx, probs, bias);
+            }
+            ggml_tensor * sel     = ggml_argsort_top_k(ctx, sel_in, n_used);
             ggml_tensor * weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_expert, 1), sel);
             weights = ggml_reshape_2d(ctx, weights, n_used, 1);
             ggml_tensor * wsum = ggml_clamp(ctx, ggml_sum_rows(ctx, weights), 6.103515625e-5f, INFINITY);
@@ -9716,8 +9723,11 @@ struct test_moe_ffn_decode : public test_case {
             for (int i = 0; i < n_used; ++i) {
                 views[i] = ggml_view_2d(ctx, experts, n_embd, 1, experts->nb[2], i * experts->nb[1]);
             }
+            // WHY (review2 R2-1): build_moe_ffn expands every expert view BEFORE the adds, so all views precede the first add in the
+            // graph. ggml_add(view, acc) makes the depth-first graph order the same (views first, then the add chain); with the
+            // old ggml_add(acc, view) the views interleaved with the adds and hid a matcher bug that closed the block at the first add.
             ggml_tensor * moe_out = views[0];
-            for (int i = 1; i < n_used; ++i) { moe_out = ggml_add(ctx, moe_out, views[i]); }
+            for (int i = 1; i < n_used; ++i) { moe_out = ggml_add(ctx, views[i], moe_out); }
 
             ggml_tensor * ffn = moe_out;
             if (shared) {
@@ -9753,6 +9763,8 @@ struct test_moe_ffn_decode : public test_case {
                 init_tensor_uniform(t, 0.5f, 1.5f);  // positive, so the all-positive router rows give separated logits
             } else if (strcmp(t->name, "sh_inp") == 0) {
                 init_tensor_uniform(t, -0.001f, 0.001f);
+            } else if (strcmp(t->name, "sel_bias") == 0) {
+                init_tensor_uniform(t, 0.0f, 0.0f);  // zero bias: same experts as the CPU, the ADD itself is what must keep the block unfused
             } else {
                 init_tensor_uniform(t);
             }
@@ -16811,6 +16823,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 512, 256, 64, 8, false, false, 1.0f));
     test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, 512, 256, 64, 12, false, true));  // two slot groups
     test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 2048, 512, 256, 8, false, true)); // Qwen4 shape
+    test_cases.emplace_back(new test_moe_ffn_decode(GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, 512, 256, 64, 8, false, false, 1.0f, 1, true)); // review2: exp_probs_b selection bias, never fused
 
     // sigmoid scoring always ranks a selection bias (GLM, DeepSeek-V2/V3.2)
     for (float scale_w : {0.0f, 2.0f}) {

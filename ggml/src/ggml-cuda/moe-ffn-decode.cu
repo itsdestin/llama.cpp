@@ -4,6 +4,7 @@
 
 #include "ggml-impl.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <mutex>
 #include <unordered_map>
@@ -83,7 +84,7 @@ static __global__ void moe_ffn_decode_kernel(const mfd_dev p) {
         }
         float wsum = 0.0f;
         for (int s = 0; s < p.n_used; ++s) {
-            float bv = -2.0f; int bi = 0x7fffffff;
+            float bv = -2.0f; int bi = 0x7fffffff;  // WHY (review2 R2-3): NaN logits never compare greater, bi would stay out of range
 #pragma unroll
             for (int j = 0; j < PER; ++j) { if (v[j] > bv) { bv = v[j]; bi = lane + 32 * j; } }
 #pragma unroll
@@ -95,7 +96,7 @@ static __global__ void moe_ffn_decode_kernel(const mfd_dev p) {
 #pragma unroll
                 for (int j = 0; j < PER; ++j) { if (j == bi / 32) { v[j] = -1.0f; } }
             }
-            if (lane == 0) { sid[s] = bi; sw[s] = bv; }
+            if (lane == 0) { sid[s] = min(bi, p.n_expert - 1); sw[s] = bv; }
             wsum += bv;
         }
         if (lane == 0) {
@@ -303,9 +304,19 @@ static bool mfd_try_region(const ggml_cgraph * g, const std::unordered_map<const
         switch (t->op) {
             case GGML_OP_MUL_MAT: n_mm++; break;       case GGML_OP_MUL_MAT_ID: n_mmid++; break;
             case GGML_OP_ADD: n_add++; break;          case GGML_OP_SCALE: n_scale++; break;
-            case GGML_OP_CLAMP: n_clamp++; break;      case GGML_OP_DIV: n_div++; break;
+            case GGML_OP_CLAMP:
+                n_clamp++;
+                // WHY (review2 R2-5): the kernel hardcodes the router-weight norm floor of build_moe_ffn
+                if (ggml_get_op_params_f32(t, 0) != 6.103515625e-5f || !std::isinf(ggml_get_op_params_f32(t, 1))) { return false; }
+                break;
+            case GGML_OP_DIV: n_div++; break;
             case GGML_OP_GLU: n_glu++; break;          case GGML_OP_MUL: n_mul++; break;
-            case GGML_OP_UNARY: n_sig++; break;        case GGML_OP_SOFT_MAX: n_soft++; break;
+            case GGML_OP_UNARY: n_sig++; break;
+            case GGML_OP_SOFT_MAX:
+                n_soft++;
+                // WHY (review2 R2-5): the kernel models a plain softmax; a scale, mask, ALiBi slope or sink would be dropped silently
+                if (t->src[1] || ggml_get_op_params_f32(t, 0) != 1.0f || ggml_get_op_params_f32(t, 1) != 0.0f) { return false; }
+                break;
             default: break;
         }
     }
@@ -343,6 +354,9 @@ static bool mfd_try_region(const ggml_cgraph * g, const std::unordered_map<const
     size_t go, uo;
     const ggml_tensor * gm = mfd_routed_operand(routed_glu->src[0], go), * um = mfd_routed_operand(routed_glu->src[1], uo);
     if (!gm || !um || n_mmid != (gm == um ? 2 : 3)) { return false; }
+    // WHY (review2 R2-1/R2-4): the block's adds are exactly the n_used-1 expert sums plus the shared-expert join; any other ADD
+    // (exp_probs_b selection bias, router-logit bias) changes the routing the kernel does not model
+    if (n_add != (int) gm->ne[1] - 1 + (has_sh ? 1 : 0)) { return false; }
     const ggml_tensor * x = mfd_strip(rt->src[1]);
     if (rt->src[0]->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || x->ne[1] != 1 || x->ne[2] != 1 ||
             x->ne[3] != 1 || rt->ne[0] > 256 || rt->ne[1] != 1 || mfd_strip(gm->src[1]) != x || mfd_strip(um->src[1]) != x ||
@@ -350,6 +364,8 @@ static bool mfd_try_region(const ggml_cgraph * g, const std::unordered_map<const
             gm->src[0]->ne[2] != rt->ne[0] || down->src[0]->ne[2] != rt->ne[0]) {
         return false;
     }
+    // WHY (review2 R2-6): phase A walks router rows at a stride of n_embd floats and the shared gate as one dense vector
+    if (rt->src[0]->nb[0] != sizeof(float) || rt->src[0]->nb[1] != x->ne[0] * sizeof(float)) { return false; }
     a.x = (const float *) x->data; a.router = (const float *) rt->src[0]->data;
     a.n_embd = (int) x->ne[0]; a.n_expert = (int) rt->ne[0]; a.n_used = (int) gm->ne[1];
     a.n_ff = (int) routed_glu->ne[0];
@@ -366,7 +382,7 @@ static bool mfd_try_region(const ggml_cgraph * g, const std::unordered_map<const
     if (has_sh) {
         const ggml_tensor * sg = shared_glu->src[0], * su = shared_glu->src[1];
         if (sg->op != GGML_OP_MUL_MAT || su->op != GGML_OP_MUL_MAT || mfd_strip(sg->src[1]) != x || mfd_strip(su->src[1]) != x ||
-                mfd_strip(sh_gate_mm->src[1]) != x || sh_gate_mm->src[0]->type != GGML_TYPE_F32 ||
+                mfd_strip(sh_gate_mm->src[1]) != x || sh_gate_mm->src[0]->type != GGML_TYPE_F32 || sh_gate_mm->src[0]->nb[0] != sizeof(float) ||
                 sh_gate_mm->src[0]->ne[0] != x->ne[0] || shared_down->src[0]->ne[0] != shared_glu->ne[0] ||
                 ggml_get_op_params_i32(shared_glu, 1) != 0) {
             return false;
@@ -416,7 +432,9 @@ int ggml_cuda_match_moe_ffn_decode(const ggml_cgraph * cgraph, int i, int cc, gg
     }
     if (end < 12 || !gated) { return -1; }
     for (int k = 0; k < end; ++k) { idx[cgraph->nodes[i + k]] = i + k; }
-    for (int hi = i + 1; hi < i + end; ++hi) {
+    // WHY (review2 R2-1): longest block first. Scanning upwards closed the block at the routed experts' last add and left the shared
+    // expert (and its gate) as separate launches; the exact add count of mfd_try_region keeps the residual add out of the block
+    for (int hi = i + end - 1; hi > i; --hi) {
         if (cgraph->nodes[hi]->op != GGML_OP_ADD) { continue; }
         ggml_cuda_moe_ffn_decode_args a;
         if (mfd_try_region(cgraph, idx, i, hi, a) && ggml_cuda_moe_ffn_decode_supported(a, cc)) {
@@ -428,6 +446,9 @@ int ggml_cuda_match_moe_ffn_decode(const ggml_cgraph * cgraph, int i, int cc, gg
 }
 
 int ggml_cuda_try_fuse_moe_ffn_decode(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
+    // WHY (review2 R2-2): the grid barrier words are shared per device and the grid assumes it is the only spinning kernel; two
+    // region kernels on different streams would corrupt the count and could each hold half the CUs (deadlock)
+    if (ctx->region) { return 0; }
     ggml_cuda_moe_ffn_decode_args a;
     const int hi = ggml_cuda_match_moe_ffn_decode(cgraph, i, ggml_cuda_info().devices[ctx->device].cc, &a);
     if (hi < 0) { return 0; }

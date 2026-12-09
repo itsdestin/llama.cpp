@@ -144,6 +144,10 @@ static inline bool mfd_close(const ggml_cgraph * g, const std::unordered_map<con
     for (int k = hi + 1; k < g->n_nodes; ++k) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = g->nodes[k]->src[s];
+            // WHY (review2 R2-1): a later node that reads a VIEW of a block intermediate (the per-expert views of build_moe_ffn's
+            // weighted experts, read by every add after the first) reads that intermediate; looking only at the direct source let
+            // the block close at the first add of the chain, which then skipped the nodes the remaining adds still read.
+            while (src && mfd_is_view(src) && src->src[0] && idx.count(src->src[0])) { src = src->src[0]; }
             const auto it = src ? idx.find(src) : idx.end();
             if (it != idx.end() && it->second >= lo && it->second < hi && mark[it->second - lo] && src != extra_out) { return false; }
         }
