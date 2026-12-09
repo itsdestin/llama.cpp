@@ -440,6 +440,16 @@ static inline bool ggml_cuda_fattn_kv_native_v_q8_0(const ggml_tensor * K, const
 #endif
 }
 
+// Whether the tile kernel needs K / V converted to f16 scratch: not when it reads q8_0 natively (raw readers need fast fp16 math).
+// One decision for ggml_cuda_flash_attn_ext_get_alloc_size() and the launch, which must agree.
+static inline void ggml_cuda_fattn_tile_need_f16(const int cc, const ggml_tensor * dst, bool & need_f16_K, bool & need_f16_V) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const bool fast_fp16 = fast_fp16_available(cc);
+    need_f16_K = !(fast_fp16 && ggml_cuda_fattn_kv_native_q8_0(K, V, dst));
+    need_f16_V = !(fast_fp16 && ggml_cuda_fattn_kv_native_v_q8_0(K, V, dst));
+}
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
@@ -1153,18 +1163,13 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     using T_V = decltype(ggml_cuda_fattn_kv_dtype<type_V>());
 
     const ggml_tensor * Q = dst->src[0];
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
 
     const int id  = ggml_cuda_get_device();
     const int cc  = ggml_cuda_info().devices[id].cc;
 
-    // q8_0 K/V are read directly by the kernel, so the f16 scratch must not be requested. The raw readers
-    // produce half2, so pre-Volta NVIDIA keeps the f16 scratch. Must match
-    // ggml_cuda_flash_attn_ext_get_alloc_size().
-    const bool fast_fp16 = fast_fp16_available(cc);
-    const bool need_f16_K = !(fast_fp16 && ggml_cuda_fattn_kv_native_q8_0(K, V, dst));
-    const bool need_f16_V = !(fast_fp16 && ggml_cuda_fattn_kv_native_v_q8_0(K, V, dst));
+    // q8_0 K/V are read directly by the kernel, so the f16 scratch must not be requested
+    bool need_f16_K, need_f16_V;
+    ggml_cuda_fattn_tile_need_f16(cc, dst, need_f16_K, need_f16_V);
 
     const int warp_size = 32;
 

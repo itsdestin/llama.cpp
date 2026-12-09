@@ -33,6 +33,7 @@
 #include <ctime>
 #include <future>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -4541,26 +4542,38 @@ struct test_add_rms_norm_mul : public test_case {
     }
 };
 
-// consecutive quantized MUL_MATs that read one src1 (qkv + z, beta/alpha, q/k/v): the CUDA/HIP backend quantizes it once
-struct test_mul_mat_shared_src1 : public test_case {
-    const ggml_type type_a;
-    const int64_t k;
-    const int64_t n_tokens;
-    const int n_mm;
+// Whole-graph checks of the CUDA/HIP q8_1 producer fusions (quantize-fused.cu, "mmvq shared quantize" in fusion.cu): the graph is
+// built by a lambda, the case name and the shape/type description make the cases distinguishable.
+struct test_q8_1_fusion : public test_case {
+    const std::string name;
+    const std::string desc;
+    const float init_range; // 0: default initialisation
+    const std::function<ggml_tensor *(ggml_context *)> build;
 
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "MUL_MAT_SHARED_SRC1";
-    }
-
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return name; }
     bool run_whole_graph() override { return true; }
+    std::string vars() override { return desc; }
 
-    std::string vars() override { return VARS_TO_STR4(type_a, k, n_tokens, n_mm); }
+    test_q8_1_fusion(std::string name, std::string desc, float init_range, std::function<ggml_tensor *(ggml_context *)> build)
+        : name(std::move(name)), desc(std::move(desc)), init_range(init_range), build(std::move(build)) {}
 
-    test_mul_mat_shared_src1(ggml_type type_a = GGML_TYPE_Q8_0, int64_t k = 256, int64_t n_tokens = 1, int n_mm = 3)
-        : type_a(type_a), k(k), n_tokens(n_tokens), n_mm(n_mm) {}
+    ggml_tensor * build_graph(ggml_context * ctx) override { return build(ctx); }
 
-    ggml_tensor * build_graph(ggml_context * ctx) override {
+    void initialize_tensors(ggml_context * ctx) override {
+        if (init_range == 0.0f) {
+            test_case::initialize_tensors(ctx);
+            return;
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -init_range, init_range);
+        }
+    }
+};
+
+// consecutive quantized MUL_MATs that read one src1 (qkv + z, beta/alpha, q/k/v): quantized once
+static test_case * make_test_mul_mat_shared_src1(ggml_type type_a, int64_t k, int64_t n_tokens, int n_mm) {
+    return new test_q8_1_fusion("MUL_MAT_SHARED_SRC1", "type_a=" + std::string(ggml_type_name(type_a)) + ",k=" + std::to_string(k) +
+            ",n_tokens=" + std::to_string(n_tokens) + ",n_mm=" + std::to_string(n_mm), 0.0f, [=](ggml_context * ctx) {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
         ggml_set_name(x, "x");
         ggml_tensor * out = nullptr;
@@ -4572,31 +4585,13 @@ struct test_mul_mat_shared_src1 : public test_case {
             out = out ? ggml_concat(ctx, mm, out, 0) : mm;
         }
         return out;
-    }
-};
+    });
+}
 
-// GGML_OP_SCALE -> SILU (of the first n_lo rows) -> MUL_MAT (quantized): the hyper-connection down/up chain of qwen4exp.
-// The CUDA/HIP backend writes the q8_1 of the silu in one kernel (no SILU and quantize launches); the scale result keeps another reader.
-struct test_scale_silu_mul_mat : public test_case {
-    const ggml_type type_a;
-    const int64_t n_lo;
-    const int64_t n_extra; // values after the n_lo ones, read as they are (the inject weights)
-    const int64_t n_out;
-    const int64_t n_tokens;
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "SCALE_SILU_MUL_MAT";
-    }
-
-    bool run_whole_graph() override { return true; }
-
-    std::string vars() override { return VARS_TO_STR5(type_a, n_lo, n_extra, n_out, n_tokens); }
-
-    test_scale_silu_mul_mat(ggml_type type_a = GGML_TYPE_Q8_0, int64_t n_lo = 128, int64_t n_extra = 4, int64_t n_out = 256, int64_t n_tokens = 1)
-        : type_a(type_a), n_lo(n_lo), n_extra(n_extra), n_out(n_out), n_tokens(n_tokens) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
+// SCALE -> SILU (of the first n_lo values) -> MUL_MAT: the hyper-connection chain of qwen4exp; the scale result keeps another reader (n_extra values)
+static test_case * make_test_scale_silu_mul_mat(ggml_type type_a, int64_t n_lo, int64_t n_extra, int64_t n_out, int64_t n_tokens) {
+    return new test_q8_1_fusion("SCALE_SILU_MUL_MAT", "type_a=" + std::string(ggml_type_name(type_a)) + ",n_lo=" + std::to_string(n_lo) +
+            ",n_extra=" + std::to_string(n_extra) + ",n_out=" + std::to_string(n_out) + ",n_tokens=" + std::to_string(n_tokens), 4.0f, [=](ggml_context * ctx) {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_lo + n_extra, n_tokens);
         ggml_tensor * w = ggml_new_tensor_2d(ctx, type_a, n_lo, n_out);
         ggml_set_name(x, "x");
@@ -4609,36 +4604,14 @@ struct test_scale_silu_mul_mat : public test_case {
         ggml_tensor * out   = ggml_concat(ctx, mm, ggml_cont(ctx, extra), 0);
         ggml_set_name(out, "out");
         return out;
-    }
+    });
+}
 
-    void initialize_tensors(ggml_context * ctx) override {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            init_tensor_uniform(t, -4.f, 4.f);
-        }
-    }
-};
-
-// RMS_NORM -> MUL(w) [-> MUL(act(gate))] -> RESHAPE -> MUL_MAT (quantized): the hyper-connection norm (the MUL result is read again, as HC_PRE does)
-// and the gated norm of the gated-delta-net layers (act = sigmoid for qwen4exp, silu for qwen3.5/next).
-struct test_rms_norm_mul_mul_mat : public test_case {
-    const ggml_type type_a;
-    const std::array<int64_t, 3> ne; // ne0, ne1 rows per column, columns
-    const int act; // -1 none, else a ggml_unary_op
-    const int64_t n_out;
-
-    std::string op_desc(ggml_tensor * t) override {
-        GGML_UNUSED(t);
-        return "RMS_NORM_MUL_MUL_MAT";
-    }
-
-    bool run_whole_graph() override { return true; }
-
-    std::string vars() override { return VARS_TO_STR5(type_a, ne, act, n_out, ne); }
-
-    test_rms_norm_mul_mul_mat(ggml_type type_a = GGML_TYPE_Q8_0, std::array<int64_t, 3> ne = {128, 32, 1}, int act = GGML_UNARY_OP_SIGMOID, int64_t n_out = 256)
-        : type_a(type_a), ne(ne), act(act), n_out(n_out) {}
-
-    ggml_tensor * build_graph(ggml_context * ctx) override {
+// RMS_NORM -> MUL(w) [-> MUL(act(gate))] -> RESHAPE -> MUL_MAT: the hyper-connection norm (plain: the MUL result is read again) and the
+// gated norm of the gated-delta-net layers (act = sigmoid for qwen4exp, silu for qwen3.5/next); act < 0 means no gate
+static test_case * make_test_rms_norm_mul_mul_mat(ggml_type type_a, std::array<int64_t, 3> ne, int act, int64_t n_out) {
+    return new test_q8_1_fusion("RMS_NORM_MUL_MUL_MAT", "type_a=" + std::string(ggml_type_name(type_a)) + ",ne=" + std::to_string(ne[0]) + "x" +
+            std::to_string(ne[1]) + "x" + std::to_string(ne[2]) + ",act=" + std::to_string(act) + ",n_out=" + std::to_string(n_out), 2.0f, [=](ggml_context * ctx) {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
         ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], act < 0 ? ne[1] : 1);
         ggml_tensor * k = ggml_new_tensor_2d(ctx, type_a, ne[0]*ne[1], n_out);
@@ -4653,19 +4626,10 @@ struct test_rms_norm_mul_mul_mat : public test_case {
             n = ggml_mul(ctx, n, ggml_unary(ctx, gate, (ggml_unary_op) act));
         }
         ggml_tensor * mm = ggml_mul_mat(ctx, k, ggml_reshape_2d(ctx, n, ne[0]*ne[1], ne[2]));
-        if (act >= 0) {
-            return mm;
-        }
         // the plain norm result has a second reader
-        return ggml_concat(ctx, mm, ggml_reshape_2d(ctx, n, ne[0]*ne[1], ne[2]), 0);
-    }
-
-    void initialize_tensors(ggml_context * ctx) override {
-        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
-            init_tensor_uniform(t, -2.f, 2.f);
-        }
-    }
-};
+        return act >= 0 ? mm : ggml_concat(ctx, mm, ggml_reshape_2d(ctx, n, ne[0]*ne[1], ne[2]), 0);
+    });
+}
 
 // GGML_OP_UNARY(RELU) + GGML_OP_SQR (fused operation)
 struct test_relu_sqr : public test_case {
@@ -4701,6 +4665,8 @@ struct test_relu_sqr : public test_case {
     }
 };
 
+// r + x * sigmoid(gate), one gate value per row: the shared-expert gate of the Qwen3-Next family MoE
+// (qwen3next, qwen35moe, qwen4exp). The CUDA/HIP backend fuses SIGMOID -> MUL -> ADD.
 // GGML_OP_UNARY(GELU|SILU|SIGMOID|SOFTPLUS) + GGML_OP_MUL (fused operation).
 struct test_unary_mul : public test_case {
     const ggml_unary_op op;
@@ -12849,18 +12815,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // q8_1 producer fusions (SCALE -> SILU -> MUL_MAT, RMS_NORM -> MUL [-> gate] -> MUL_MAT)
     for (ggml_type type_a : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
         for (int64_t nt : { 1, 4 }) {
-            test_cases.emplace_back(new test_mul_mat_shared_src1(type_a, 256, nt, 2));
-            test_cases.emplace_back(new test_mul_mat_shared_src1(type_a, 512, nt, 3));
+            test_cases.emplace_back(make_test_mul_mat_shared_src1(type_a, 256, nt, 2));
+            test_cases.emplace_back(make_test_mul_mat_shared_src1(type_a, 512, nt, 3));
         }
     }
     for (ggml_type type_a : { GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K }) {
         for (int64_t nt : { 1, 4 }) {
-            test_cases.emplace_back(new test_scale_silu_mul_mat(type_a, 256, 4, 512, nt));
+            test_cases.emplace_back(make_test_scale_silu_mul_mat(type_a, 256, 4, 512, nt));
         }
-        test_cases.emplace_back(new test_rms_norm_mul_mul_mat(type_a, { 128, 32, 1 }, GGML_UNARY_OP_SIGMOID, 256));
-        test_cases.emplace_back(new test_rms_norm_mul_mul_mat(type_a, { 128, 32, 4 }, GGML_UNARY_OP_SILU,    256));
-        test_cases.emplace_back(new test_rms_norm_mul_mul_mat(type_a, { 512, 4, 1 },  -1,                    256));
-        test_cases.emplace_back(new test_rms_norm_mul_mul_mat(type_a, { 512, 4, 3 },  -1,                    256));
+        test_cases.emplace_back(make_test_rms_norm_mul_mul_mat(type_a, { 128, 32, 1 }, GGML_UNARY_OP_SIGMOID, 256));
+        test_cases.emplace_back(make_test_rms_norm_mul_mul_mat(type_a, { 128, 32, 4 }, GGML_UNARY_OP_SILU,    256));
+        test_cases.emplace_back(make_test_rms_norm_mul_mul_mat(type_a, { 512, 4, 1 },  -1,                    256));
+        test_cases.emplace_back(make_test_rms_norm_mul_mul_mat(type_a, { 512, 4, 3 },  -1,                    256));
     }
 
     // fused relu + sqr (squared ReLU)
@@ -12908,6 +12874,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a unary op with no fused kernel must fall back to the three-op chain
     test_cases.emplace_back(new test_add_unary_mul(GGML_UNARY_OP_GELU, GGML_TYPE_F32, { 32, 7, 1, 1 }));
+
+    // SIGMOID -> MUL -> ADD with a per-row gate (shared-expert gate): decode, verify, prefill and odd shapes
 
     // fused [SCALE ->] UNARY [-> SCALE] chains
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {

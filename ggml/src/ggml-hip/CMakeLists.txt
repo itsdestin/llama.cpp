@@ -113,14 +113,6 @@ if (GGML_HIP_EXPORT_METRICS)
     set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -Rpass-analysis=kernel-resource-usage --save-temps")
 endif()
 
-# WHY (rdna35-max): the AMDGPU backend unrolls loops with local (scratch) arrays more aggressively when told to; a community
-# gfx1151 benchmark build (llama.cpp PR #21344 thread) used 600. Off by default, no effect unless the user sets it, e.g.
-#   cmake -DGGML_HIP_UNROLL_THRESHOLD_LOCAL=600 ...   (isolated gain unmeasured; A/B it with queue-max.sh ablation)
-set(GGML_HIP_UNROLL_THRESHOLD_LOCAL "" CACHE STRING "ggml: HIP -mllvm --amdgpu-unroll-threshold-local value (empty = compiler default)")
-if (GGML_HIP_UNROLL_THRESHOLD_LOCAL)
-    set(CMAKE_HIP_FLAGS "${CMAKE_HIP_FLAGS} -mllvm --amdgpu-unroll-threshold-local=${GGML_HIP_UNROLL_THRESHOLD_LOCAL}")
-endif()
-
 if (NOT GGML_CUDA_FA)
     add_compile_definitions(GGML_CUDA_NO_FA)
 endif()
