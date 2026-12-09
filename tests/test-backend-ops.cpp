@@ -4541,6 +4541,40 @@ struct test_add_rms_norm_mul : public test_case {
     }
 };
 
+// consecutive quantized MUL_MATs that read one src1 (qkv + z, beta/alpha, q/k/v): the CUDA/HIP backend quantizes it once
+struct test_mul_mat_shared_src1 : public test_case {
+    const ggml_type type_a;
+    const int64_t k;
+    const int64_t n_tokens;
+    const int n_mm;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SHARED_SRC1";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR4(type_a, k, n_tokens, n_mm); }
+
+    test_mul_mat_shared_src1(ggml_type type_a = GGML_TYPE_Q8_0, int64_t k = 256, int64_t n_tokens = 1, int n_mm = 3)
+        : type_a(type_a), k(k), n_tokens(n_tokens), n_mm(n_mm) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * out = nullptr;
+        // concat(mm0, concat(mm1, mm2)): the graph visits the matmuls one after the other
+        for (int i = n_mm - 1; i >= 0; --i) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, type_a, k, 64 + 32*i);
+            ggml_set_name(w, ("w" + std::to_string(i)).c_str());
+            ggml_tensor * mm = ggml_mul_mat(ctx, w, x);
+            out = out ? ggml_concat(ctx, mm, out, 0) : mm;
+        }
+        return out;
+    }
+};
+
 // GGML_OP_SCALE -> SILU (of the first n_lo rows) -> MUL_MAT (quantized): the hyper-connection down/up chain of qwen4exp.
 // The CUDA/HIP backend writes the q8_1 of the silu in one kernel (no SILU and quantize launches); the scale result keeps another reader.
 struct test_scale_silu_mul_mat : public test_case {
@@ -12813,6 +12847,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_unary(GGML_UNARY_OP_TANH, GGML_TYPE_F32, { 16, 4, 1, 1 }));
 
     // q8_1 producer fusions (SCALE -> SILU -> MUL_MAT, RMS_NORM -> MUL [-> gate] -> MUL_MAT)
+    for (ggml_type type_a : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
+        for (int64_t nt : { 1, 4 }) {
+            test_cases.emplace_back(new test_mul_mat_shared_src1(type_a, 256, nt, 2));
+            test_cases.emplace_back(new test_mul_mat_shared_src1(type_a, 512, nt, 3));
+        }
+    }
     for (ggml_type type_a : { GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K }) {
         for (int64_t nt : { 1, 4 }) {
             test_cases.emplace_back(new test_scale_silu_mul_mat(type_a, 256, 4, 512, nt));

@@ -11,6 +11,7 @@
 #include "mmvq.cuh"
 #include "fwht.cuh"
 #include "quantize-fused.cuh"
+#include "quantize.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -2769,6 +2770,45 @@ static int ggml_cuda_try_fuse_rms_norm_mul_mmvq(ggml_backend_cuda_context * cuda
 }
 
 
+// Consecutive MMVQ matmuls that read the same src1 (qkv + z and beta/alpha of the gated-delta-net layers, q/k/v of attention) each launch their own
+// quantize_q8_1 of it. Quantize once and run them back to back. Only consecutive nodes: nothing can write src1 in between, and the pool
+// allocation lives inside this one call (the VMM pool wants its frees in LIFO order).
+static int ggml_cuda_try_fuse_mmvq_shared_quantize(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    if (!ggml_cuda_quant_fusion_enabled(cuda_ctx, cc)) {
+        return 0;
+    }
+    ggml_tensor * first = cgraph->nodes[i];
+    if (!ggml_cuda_mmvq_reads_plain_q8_1(first, cc)) {
+        return 0;
+    }
+    const ggml_tensor * src1 = first->src[1];
+
+    int group[4] = { i, -1, -1, -1 };
+    int n = 1;
+    for (int j = ggml_cuda_next_real_node(cgraph, i); j >= 0 && n < 4; j = ggml_cuda_next_real_node(cgraph, j)) {
+        const ggml_tensor * next = cgraph->nodes[j];
+        const ggml_tensor * s1   = next->op == GGML_OP_MUL_MAT ? next->src[1] : nullptr;
+        if (!s1 || (next->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || s1->data != src1->data || s1->type != src1->type ||
+                !ggml_are_same_shape(s1, src1) || s1->nb[1] != src1->nb[1] || !ggml_cuda_mmvq_reads_plain_q8_1(next, cc)) {
+            break;
+        }
+        group[n++] = j;
+    }
+    if (n < 2) {
+        return 0;
+    }
+
+    const int64_t n_pad = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    ggml_cuda_pool_alloc<char> q8_1(cuda_ctx->pool(), src1->ne[1] * n_pad / QK8_1 * sizeof(block_q8_1));
+    quantize_row_q8_1_cuda(src1->data, src1->type, q8_1.get(), src1->ne[0], src1->nb[1] / sizeof(float), 0, 0,
+                           n_pad, src1->ne[1], 1, 1, cuda_ctx->stream());
+    for (int g = 0; g < n; ++g) {
+        ggml_cuda_mmvq_with_q8_1(*cuda_ctx, cgraph->nodes[group[g]], q8_1.get());
+    }
+    return group[n - 1] - i;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -3335,6 +3375,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
+    }
+
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_mmvq_shared_quantize(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     return 0;
