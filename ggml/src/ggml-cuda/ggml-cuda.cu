@@ -1029,6 +1029,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (concurrent_scratch != nullptr) {
         ggml_backend_buffer_free(concurrent_scratch);
     }
+    for (ggml_backend_buffer_t b : concurrent_scratch_old) {
+        ggml_backend_buffer_free(b);
+    }
 }
 
 
@@ -3956,7 +3959,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         return seen;
     };
 
-    for (int join_idx = 0; join_idx < cgraph->n_nodes; ++join_idx) {
+    // WHY: blocks the fused MoE FFN region owns need no second stream; this path now only serves MoE models the region does not
+    // match. GGML_CUDA_SHEXP_STREAM=0 turns it off for the A/B that decides whether it is worth its ~330 lines.
+    static const char * shexp_stream_env = getenv("GGML_CUDA_SHEXP_STREAM");
+    const bool shexp_stream = shexp_stream_env == nullptr || atoi(shexp_stream_env) != 0;
+
+    for (int join_idx = 0; shexp_stream && join_idx < cgraph->n_nodes; ++join_idx) {
         ggml_tensor * join_node = cgraph->nodes[join_idx];
         if (join_node->op != GGML_OP_ADD) {
             continue;
@@ -4054,6 +4062,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             continue;
         }
         concurrent_events.emplace(fork_node, std::move(concurrent_event));
+        // WHY (review F3): stream 1 reads the fork output while stream 0 runs the routed nodes; keep it alive to the join
+        // instead of relying on the model building the routed experts first.
+        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(fork_node), join_node);
         GGML_LOG_DEBUG("Adding shared-expert stream at node %s %p\n", fork_node->name, fork_node);
         concurrent_node_ranges.emplace_back(fork_idx, join_idx);
 
@@ -4088,11 +4099,17 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 
         if (needed > 0) {
             if (cuda_ctx->concurrent_scratch == nullptr || cuda_ctx->concurrent_scratch_size < needed) {
+                // WHY (review F2): tensors of graphs optimized earlier still point into the old buffer, so growing must not
+                // free it; retire it (freed with the context). A failed allocation cannot be dereferenced below: skip placement.
                 if (cuda_ctx->concurrent_scratch != nullptr) {
-                    ggml_backend_buffer_free(cuda_ctx->concurrent_scratch);
+                    cuda_ctx->concurrent_scratch_old.push_back(cuda_ctx->concurrent_scratch);
                 }
                 cuda_ctx->concurrent_scratch      = ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(cuda_ctx->device), needed);
-                cuda_ctx->concurrent_scratch_size = needed;
+                cuda_ctx->concurrent_scratch_size = cuda_ctx->concurrent_scratch ? needed : 0;
+                if (cuda_ctx->concurrent_scratch == nullptr) {
+                    cuda_ctx->stream_context().concurrent_events.clear(); // no isolated scratch, so no concurrency
+                    return;
+                }
             }
 
             char * const base = (char *) ggml_backend_buffer_get_base(cuda_ctx->concurrent_scratch);
