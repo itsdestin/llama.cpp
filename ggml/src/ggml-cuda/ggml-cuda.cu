@@ -29,6 +29,7 @@
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fusion.cuh"
+#include "ggml-cuda/moe-ffn-decode.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -3997,6 +3998,17 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
         if (fork_idx < 0) {
+            continue;
+        }
+
+        // WHY: the fused MoE FFN decode kernel (moe-ffn-decode.cu) runs router, routed AND shared experts in one launch,
+        // so the shared-expert second stream is unnecessary for such a block (and would stop the fusion from firing).
+        bool owned_by_fused_block = false;
+        for (int r = fork_idx + 1; r < join_idx && !owned_by_fused_block; ++r) {
+            owned_by_fused_block = cgraph->nodes[r]->op == GGML_OP_MUL_MAT &&
+                ggml_cuda_match_moe_ffn_decode(cgraph, r, ggml_cuda_info().devices[cuda_ctx->device].cc, nullptr) == join_idx;
+        }
+        if (owned_by_fused_block) {
             continue;
         }
 

@@ -12,6 +12,7 @@
 #include "fwht.cuh"
 #include "quantize-fused.cuh"
 #include "quantize.cuh"
+#include "moe-ffn-decode.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -2831,6 +2832,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    // whole single-token MoE FFN block (router..shared expert) in one launch, RDNA3.5 only
+    if (node->op == GGML_OP_MUL_MAT) {
+        if (int n = ggml_cuda_try_fuse_moe_ffn_decode(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;
@@ -3313,6 +3321,15 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // fused single-token MoE FFN block: keep its activation inputs alive until its last node so the output cannot alias them
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
+            const int hi = ggml_cuda_match_moe_ffn_decode(cgraph, i, ggml_cuda_info().devices[cuda_ctx->device].cc, nullptr);
+            if (hi > i) {
+                add_alloc_deps(i, hi);
+                i = hi;
+                continue;
+            }
+        }
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
