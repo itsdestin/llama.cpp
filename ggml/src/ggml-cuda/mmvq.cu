@@ -1234,14 +1234,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int     blocks_per_row_x      = ncols_x / qk;
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
 
-    // DROP BEFORE MERGE once the defaults are measured: sweep knobs for the RDNA3.5 shape rules below (0 turns a rule off)
-    static const int rdna35_rows4_iters = getenv("GGML_CUDA_MMVQ_ROWS4_ITERS") ? atoi(getenv("GGML_CUDA_MMVQ_ROWS4_ITERS")) : 2;
-    static const int rdna35_wide_blocks = getenv("GGML_CUDA_MMVQ_WIDE_BLOCKS") ? atoi(getenv("GGML_CUDA_MMVQ_WIDE_BLOCKS")) : 512;
-
     const auto should_use_small_k = [&](int c_ncols_dst) {
         if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
             // rows that fit in a couple of wave-iterations; 4 rows per block must divide the matrix (no tail guard on loads)
-            return c_ncols_dst == 1 && blocks_per_row_x <= rdna35_rows4_iters*blocks_per_iter_1warp && nrows_x % 4 == 0;
+            return c_ncols_dst == 1 && blocks_per_row_x <= 2*blocks_per_iter_1warp && nrows_x % 4 == 0;
         }
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
@@ -1284,7 +1280,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
             // few rows, long K, no expert gather: not enough waves to hide the load latency of the K loop
             return !has_ids && blocks_per_row_x >= 8*blocks_per_iter_1warp &&
-                   int64_t(nrows_x)*nchannels_dst*nsamples_dst <= rdna35_wide_blocks;
+                   int64_t(nrows_x)*nchannels_dst*nsamples_dst <= 512;
         }
         if (table_id != MMVQ_PARAMETERS_GB10) {
             return false;
