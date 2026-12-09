@@ -3311,6 +3311,47 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// WHY (profiling experiment): no rocprofv3 on the test machine, so GGML_OP_PROF=<file> times every
+// graph node with GPU events (CUDA/HIP graphs must be off: GGML_CUDA_DISABLE_GRAPHS=1). Per graph it
+// writes "<graph#> <n_tokens> <label> <gpu_us> <count>" lines, plus "<graph#> <n_tokens> _gap <us>" =
+// time the GPU stream sat between the end of one node and the start of the next (host/launch gaps).
+#include <map>
+#include <string>
+#include <chrono>
+static inline int nodes_to_skip_prof(const ggml_tensor *) { return 0; }
+#if defined(GGML_USE_HIP)
+#define GGML_PROF_EV_CREATE hipEventCreate
+#define GGML_PROF_EV_ELAPSED hipEventElapsedTime
+#else
+#define GGML_PROF_EV_CREATE cudaEventCreate
+#define GGML_PROF_EV_ELAPSED cudaEventElapsedTime
+#endif
+struct ggml_op_prof_state {
+    FILE * f = nullptr; long graph_no = 0;
+    std::vector<double> times; std::vector<std::string> labels; std::chrono::steady_clock::time_point g0, last_t1; bool have_last = false;
+};
+static ggml_op_prof_state * ggml_op_prof() {
+    static ggml_op_prof_state * st = [] {
+        const char * e = getenv("GGML_OP_PROF");
+        if (!e) return (ggml_op_prof_state *) nullptr;
+        auto * s = new ggml_op_prof_state(); s->f = fopen(e, "w"); return s;
+    }();
+    return st;
+}
+static std::string ggml_op_prof_label(const ggml_tensor * node, const ggml_tensor * last) {
+    std::string n = node->name; std::string clean;
+    for (char c : n) { if (!(c >= '0' && c <= '9')) clean += c; }
+    while (!clean.empty() && (clean.back() == '-' || clean.back() == ' ')) clean.pop_back();
+    std::string l = std::string(ggml_op_name(node->op));
+    if (node->op == GGML_OP_UNARY) l += std::string(":") + ggml_unary_op_name(ggml_get_unary_op(node));
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_GET_ROWS) && node->src[0]) l += std::string("[") + ggml_type_name(node->src[0]->type) + "]";
+    if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[1]) l += std::string("[kv=") + std::to_string(node->src[1]->ne[1]) + " nkvmax=" + std::to_string(ggml_get_op_params_i32(node, 4)) + "]";
+    if (last != node) l += std::string("+") + ggml_op_name(last->op);
+    l += "|" + clean;
+    for (auto & c : l) if (c == ' ') c = '_';
+    return l;
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3553,7 +3594,26 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                // WHY: GPU event timestamps read 0 on this machine (ROCm 7.2.4, kernel 7.2.9), so each op is
+                // timed on the host with a stream sync after it; ~19 us launch+sync overhead is in every sample.
+                ggml_op_prof_state * prof_st = (!use_cuda_graph) ? ggml_op_prof() : nullptr;
+                std::chrono::steady_clock::time_point prof_t0;
+                if (prof_st) {
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream())); prof_t0 = std::chrono::steady_clock::now();
+                    // WHY: fused op groups launch their kernels before this point and skip the timing below;
+                    // the time since the previous op's end (fused kernels + host work) is booked as "gap>" + next op.
+                    if (prof_st->have_last) {
+                        prof_st->times.push_back(std::chrono::duration<double, std::micro>(prof_t0 - prof_st->last_t1).count());
+                        prof_st->labels.push_back(std::string("gap>") + ggml_op_prof_label(node, node));
+                    }
+                }
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (prof_st) {
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                    prof_st->last_t1 = std::chrono::steady_clock::now(); prof_st->have_last = true;
+                    prof_st->times.push_back(std::chrono::duration<double, std::micro>(prof_st->last_t1 - prof_t0).count());
+                    prof_st->labels.push_back(ggml_op_prof_label(node, cgraph->nodes[i + nodes_to_skip_prof(node)]));
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -3583,6 +3643,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         } else {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
         }
+    }
+
+    if (ggml_op_prof_state * st = ggml_op_prof(); st && !st->times.empty()) {
+        std::map<std::string, std::pair<double, int>> acc; double sum = 0;
+        for (size_t k = 0; k < st->times.size(); ++k) { auto & a = acc[st->labels[k]]; a.first += st->times[k]; a.second++; sum += st->times[k]; }
+        int64_t ntok = -1;
+        for (int q = 0; q < cgraph->n_nodes; ++q) { if (cgraph->nodes[q]->op == GGML_OP_GET_ROWS && cgraph->nodes[q]->src[1]) { ntok = cgraph->nodes[q]->src[1]->ne[0]; break; } }
+        for (auto & kv : acc) fprintf(st->f, "%ld %lld %s %.1f %d\n", st->graph_no, (long long) ntok, kv.first.c_str(), kv.second.first, kv.second.second);
+        fprintf(st->f, "%ld %lld _wall %.1f %zu\n", st->graph_no, (long long) ntok, sum, st->times.size());
+        fflush(st->f);
+        st->times.clear(); st->labels.clear(); st->graph_no++; st->have_last = false;
     }
 
     if (use_cuda_graph && !cuda_graph_update_required) {

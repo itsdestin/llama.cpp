@@ -259,6 +259,18 @@ void ggml_cuda_mul_mat_q(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+
+            // WHY: a tile that only fits the mean bucket splits every above-average expert into two tiles,
+            // each re-reading that expert's weight rows; Gufo (gfx1151) picks a tile >= 2x the mean instead.
+            // GGML_CUDA_MMQ_MOE_J=<8..128> forces the MoE tile width so it can be swept on a device;
+            // unset keeps the default above. Tuning aid, not a user setting.
+            static const int moe_j_env = [] {
+                const char * s = getenv("GGML_CUDA_MMQ_MOE_J");
+                return s ? atoi(s) : 0;
+            }();
+            if (moe_j_env > 0) {
+                ncols_opt = std::min<int64_t>(moe_j_env, 128);
+            }
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
