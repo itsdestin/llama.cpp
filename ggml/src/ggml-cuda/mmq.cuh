@@ -1067,7 +1067,7 @@ static __global__ void mul_mat_q(
     // The fused write-back needs accumulators l and l + ne/2 to hold rows r and r + 8 of the same column.
     // That holds for the NVIDIA MMA layout and for the RDNA3/RDNA3.5 WMMA C layout (row 2*l + lane/16),
     // but not for RDNA4 (row 8*(lane/16) + l) or CDNA, see ggml_cuda_mmq_write_back_mma.
-#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_256B_AVAILABLE)
+#if defined(TURING_MMA_AVAILABLE) || (defined(AMD_WMMA_256B_AVAILABLE) && defined(RDNA3_5)) // WHY (review2 R2-6): only gfx1151 has run the AMD fused write-back
     constexpr bool fusion_available = true;
 #else
     constexpr bool fusion_available = false;

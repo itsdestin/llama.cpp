@@ -681,8 +681,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     // WHY: a draft step reads the whole output matrix (about 80% of its bytes: 248k rows x n_embd) to score every
     // token, but drafts only need the common ones. Score the first rows (Qwen's ids run roughly most to least
     // frequent), pad the rest with a very low logit so the logits keep their n_vocab shape. The target still
-    // verifies every token, so output is unchanged; only drafts of rare tokens are lost. LLAMA_MTP_HEAD_ROWS=0 turns it off.
-    static const int64_t head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 98304;
+    // verifies every token, so output is unchanged; only drafts of rare tokens are lost. LLAMA_MTP_HEAD_ROWS=<rows> (e.g. 98304) turns it on; default is the full head.
+    static const int64_t head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 0;  // WHY (review2 R2-4): opt-in until the acceptance A/B; 0 = full head
     const int64_t n_out_rows = model.output->ne[1];
     if (head_rows > 0 && head_rows < n_out_rows) {
         // rows are contiguous, so a leading-rows view is a valid smaller matrix of any type
