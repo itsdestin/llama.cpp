@@ -438,6 +438,28 @@ static ggml_cuda_device_info ggml_cuda_init() {
                       id, prop.name, prop.gcnArchName, info.devices[id].cc & 0xffff,
                       device_vmm ? "yes" : "no", prop.warpSize,
                       device_vram_mib);
+
+        // WHY (gpu study 2026-12-10, gfx1151 Strix Halo, Qwen4 Q4 llama-bench tg128x4, median of 3 interleaved rounds): HIP's default host sync
+        // spins a CPU core in user space while the GPU decodes (llama-server's decode thread showed ~100% of a core). GGML_HIP_BLOCKING_SYNC=1
+        // makes host waits block instead: CPU-seconds per run -28% at d0 and -26% at d16k (about 15 / 30 ms of CPU per generated token, 0.7-1.2
+        // cores), decode speed +0.7% at d0 and -3.4% at d16k, package power unchanged (~60 W, at its limit while decoding). So it is a CPU /
+        // battery / heat saving, not a speed win: default off; a front end can turn it on when on battery. Set once per physical device, before
+        // any stream or allocation; a failure only warns (the default spin wait stays).
+        if (info.devices[id].virtual_index == 0) {
+            static const bool blocking_sync = [] {
+                const char * env = getenv("GGML_HIP_BLOCKING_SYNC");
+                return env != nullptr && atoi(env) == 1;
+            }();
+            if (blocking_sync) {
+                const hipError_t err_dev   = hipSetDevice(physical_id);
+                const hipError_t err_flags = err_dev == hipSuccess ? hipSetDeviceFlags(hipDeviceScheduleBlockingSync) : err_dev;
+                if (err_flags == hipSuccess) {
+                    GGML_LOG_INFO("  Device %d: GGML_HIP_BLOCKING_SYNC=1, host waits block instead of spinning\n", id);
+                } else {
+                    GGML_LOG_WARN("  Device %d: GGML_HIP_BLOCKING_SYNC=1 ignored: %s\n", id, hipGetErrorString(err_flags));
+                }
+            }
+        }
 #elif defined(GGML_USE_MUSA)
         info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
         info.devices[id].cc = GGML_CUDA_CC_OFFSET_MTHREADS + prop.major * 0x100;
