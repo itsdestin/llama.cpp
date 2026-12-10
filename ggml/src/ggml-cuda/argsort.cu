@@ -199,11 +199,47 @@ static inline __device__ void bitonic_step(const float * x_row, int * dst_row, c
 // (k, j) stage runs all owned columns before the barrier; a pair
 // (col, col ^ j) is exchanged by the owner of its lower index only.
 template<ggml_sort_order order>
-static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int ncols, int ncols_pad) {
+static __global__ void k_argsort_f32_i32(const float * x, int * dst, const int ncols, int ncols_pad, const int keep) {
     const int row = blockIdx.x;
 
     const float * x_row = x + row * ncols;
     extern __shared__ int dst_row[];
+
+    // WHY: a top-k caller (keep > 0) needs only the best `keep` columns. A row with at most `keep` entries that are
+    // not -inf (a sparse-attention indexer at short context: masked pools score -inf) is answered by listing the
+    // live columns first and the rest after, which needs no sort. One column per thread, so ncols_pad == blockDim.x.
+    if (keep > 0) {
+        int * warp_tot = dst_row + ncols_pad; // 32 ints past the row buffer, sized by the launcher
+        const int col  = threadIdx.x;
+        const int lane = col % WARP_SIZE;
+        const int warp = col / WARP_SIZE;
+        const int live = (col < ncols && __float_as_uint(x_row[col]) != 0xff800000u) ? 1 : 0; // != -inf
+        int incl = live;
+#pragma unroll
+        for (int o = 1; o < WARP_SIZE; o *= 2) {
+            const int t = ggml_cuda_shfl_up(incl, o, WARP_SIZE);
+            if (lane >= o) {
+                incl += t;
+            }
+        }
+        if (lane == WARP_SIZE - 1) {
+            warp_tot[warp] = incl;
+        }
+        __syncthreads();
+        int before = 0;
+        int total  = 0;
+        for (int w = 0; w < (int) (blockDim.x / WARP_SIZE); ++w) {
+            before += w < warp ? warp_tot[w] : 0;
+            total  += warp_tot[w];
+        }
+        if (total <= keep) {
+            const int excl = before + incl - live;
+            if (col < ncols) {
+                dst[row * ncols + (live ? excl : total + (col - excl))] = col;
+            }
+            return;
+        }
+    }
 
     // initialize indices
     for (int col = threadIdx.x; col < ncols_pad; col += blockDim.x) {
@@ -240,7 +276,8 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
                                   const int       ncols,
                                   const int       nrows,
                                   ggml_sort_order order,
-                                  cudaStream_t    stream) {
+                                  cudaStream_t    stream,
+                                  const int       keep) {
     // bitonic sort requires ncols to be power of 2
     const int ncols_pad = next_power_of_2(ncols);
 
@@ -248,17 +285,19 @@ void argsort_f32_i32_cuda_bitonic(const float *   x,
     // thread beyond it; shared memory is the remaining bound
     const dim3 block_dims(ncols_pad < CUDA_ARGSORT_BLOCK_SIZE ? ncols_pad : CUDA_ARGSORT_BLOCK_SIZE, 1, 1);
     const dim3 block_nums(nrows, 1, 1);
-    const size_t shared_mem = ncols_pad * sizeof(int);
+    // the live-column shortcut needs one column per thread and whole warps
+    const int keep_eff = (ncols_pad <= CUDA_ARGSORT_BLOCK_SIZE && ncols_pad % WARP_SIZE == 0 && ncols_pad <= 32*WARP_SIZE) ? keep : 0;
+    const size_t shared_mem = ncols_pad * sizeof(int) + (keep_eff > 0 ? 32 * sizeof(int) : 0);
 
     // FIXME: this limit could be raised by ~2-4x on Ampere or newer
     GGML_ASSERT(shared_mem <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
 
     if (order == GGML_SORT_ORDER_ASC) {
         k_argsort_f32_i32<GGML_SORT_ORDER_ASC>
-            <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+            <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad, keep_eff);
     } else if (order == GGML_SORT_ORDER_DESC) {
         k_argsort_f32_i32<GGML_SORT_ORDER_DESC>
-            <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad);
+            <<<block_nums, block_dims, shared_mem, stream>>>(x, dst, ncols, ncols_pad, keep_eff);
     } else {
         GGML_ABORT("fatal error");
     }
