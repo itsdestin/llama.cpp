@@ -644,6 +644,10 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     const auto *   idx     = mem->get_mem_idx();
     const uint32_t kv_size = idx->get_size();
     const uint32_t kpool   = mem->get_kpool();
+    // WHY: with one sequence the pooled key of pool k lives in the pooled half of cell k, so the n_pool rows the
+    // indexer reads are adjacent in memory (cold scattered reads were the cost at depth). Cells below n_pool are
+    // old tokens never rewritten while their pool is valid: rewriting position p stales every pool from p/kpool on.
+    const bool slot_mode = idx->get_n_seq_max() == 1;
 
     st.n_pool_real = lay.n_pool_real;
     st.n_new       = 0;
@@ -661,7 +665,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
     // share their pools, whose single pooled row they all read through pool_cells, so the scatter rows stay unique
     auto mark = [&](llama_seq_id s, size_t k) {
         const auto & sq  = lay.seqs[s];
-        const size_t rep = (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
+        const size_t rep = slot_mode ? (size_t) sq.strm*kv_size + k : (size_t) sq.strm*kv_size + sq.cells[sq.pools[k] + kpool - 1].second;
         if (st.rep_gen[rep] != st.generation) {
             st.rep_gen[rep] = st.generation;
             st.is_new[pool_start[s] + k] = st.generation;
@@ -786,6 +790,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     const uint32_t kv_size = mem->get_mem_idx()->get_size();
+    const bool slot_mode = mem->get_mem_idx()->get_n_seq_max() == 1; // see kpool_build_state
     const uint32_t n_stream_kv = mem->get_mem_idx()->get_n_stream();
 
     auto gcell = [&](const llama_memory_hybrid_idx::kpool_layout::seq & sq, uint32_t cell) {
@@ -869,7 +874,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             const uint32_t j = sq.pools[pi];
 
             // The pooled key lives in the last member's row.
-            const uint32_t rep = sq.cells[j + kpool - 1].second;
+            const uint32_t rep = slot_mode ? (uint32_t) pi : sq.cells[j + kpool - 1].second;
             if (!is_rep.empty()) {
                 is_rep[gcell(sq, rep)] = 1;
             }
