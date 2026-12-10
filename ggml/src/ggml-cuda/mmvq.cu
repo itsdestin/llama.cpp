@@ -744,13 +744,18 @@ static __global__ void mul_mat_vec_q(
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
-    constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
+    // WHY (r6-ink-dec): a short NVFP4 row (MoE down, K = 1152 = 18 blocks of 64) at two lanes per block takes two trips of a wave
+    // (16 blocks, then 2) and the second trip waits on a second round of loads with 4 lanes active: 79 us for 11.9 MB (150 GB/s).
+    // One lane per block retires it in one trip: 57 us (202 GB/s). small_k is chosen for rows of up to two trips at the narrow width,
+    // which is at most one trip at the wide one.
+    constexpr bool wide_lanes = type == GGML_TYPE_NVFP4 && small_k && table_id == MMVQ_PARAMETERS_RDNA3_5;
+    constexpr int vdr = wide_lanes ? 2*get_vdr_mmvq(type) : get_vdr_mmvq(type);
     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
     constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = wide_lanes ? vec_dot_nvfp4_q8_1_vdr<2*VDR_NVFP4_Q8_1_MMVQ> : get_vec_dot_q_cuda(type);
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*blockIdx.x;
