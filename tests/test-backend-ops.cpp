@@ -6640,7 +6640,8 @@ struct test_hc_up_fused : public test_case {
     std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "HC_UP_FUSED"; }
     bool run_whole_graph() override { return true; }
     std::string vars() override { return VARS_TO_STR5(t_di, t_up, n_embd, n_lo, n_layers); }
-    double max_nmse_err() override { return 5e-4; }
+    // WHY: the fused kernel must match the unfused GPU path to rounding; GGML_TEST_HCUP_NMSE lets a run print the real error (set it tiny, compare GGML_CUDA_HC_UP_FUSED=0 vs 1)
+    double max_nmse_err() override { const char * e = getenv("GGML_TEST_HCUP_NMSE"); return e ? atof(e) : 5e-4; }
     uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 0; }
 
     test_hc_up_fused(ggml_type t_di = GGML_TYPE_Q8_0, ggml_type t_up = GGML_TYPE_Q8_0, int64_t n_embd = 512, int64_t n_lo = 64, int n_layers = 2)
@@ -6673,7 +6674,7 @@ struct test_hc_up_fused : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-            init_tensor_uniform(t, -0.1f, 0.1f);
+            { const char * e = getenv("GGML_TEST_HCUP_AMP"); const float a = e ? (float) atof(e) : 0.1f; init_tensor_uniform(t, -a, a); }
         }
     }
 };
