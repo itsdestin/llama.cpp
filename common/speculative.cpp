@@ -3681,6 +3681,28 @@ void common_speculative_draft(common_speculative * spec) {
                 const size_t keep = impl->adapt_len((int) result.size());
                 result.resize(keep);
                 if (dp.result_q && !dp.result_q->empty()) { dp.result_q->resize(keep); }
+
+                // WHY: lookup-first lets an n-gram draft pre-empt the model drafter, but a short lookup match on structured text (tool JSON)
+                // can win a round the drafter would have used better. Keep the lookup draft only if the tokens it is expected to get accepted
+                // (sum over its positions of the chain of learned acceptances) beat what the model drafter is expected to get over its full block.
+                if (!result.empty() && impl->type != COMMON_SPECULATIVE_TYPE_DRAFT_MTP && getenv("LLAMA_SPEC_LOOKUP_GATE")) {
+                    auto expected = [](const common_speculative_impl & m, size_t n) {
+                        float chain = 1.0f, e = 0.0f;
+                        for (size_t k = 0; k < n && k < m.pos_acc.size(); ++k) { chain *= m.pos_acc[k]; e += chain; }
+                        return e;
+                    };
+                    if (impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD || impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE ||
+                        impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K || impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V ||
+                        impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE) {
+                        for (auto & other : spec->impls) {
+                            if (other.get() == impl.get() || other->type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD) { continue; }
+                            const float e_other  = expected(*other, (size_t) other->adapt_len(other->n_max));
+                            const float e_lookup = expected(*impl, result.size());
+                            if (e_lookup < e_other) { result.clear(); if (dp.result_q) { dp.result_q->clear(); } }
+                            break;
+                        }
+                    }
+                }
             }
 
             // a new draft has been sampled
