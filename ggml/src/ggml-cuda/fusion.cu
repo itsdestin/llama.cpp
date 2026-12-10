@@ -17,6 +17,7 @@
 #include "ssm-conv.cuh"
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
+#include "hc-up-fused.cuh"
 #include "unary.cuh"
 #include "ew.cuh"
 
@@ -3183,6 +3184,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     // last: the specific patterns above (hc_post gate, topk-moe, norms ...) win where they apply
+    // hc_up of a decode-token HC mixer: SCALE+SILU, the up matmul and the gated mean over the streams in one launch (before the generic chain claims the SCALE)
+    if (node->op == GGML_OP_SCALE) {
+        if (int n = ggml_cuda_try_fuse_hc_up(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+
     return ggml_cuda_try_fuse_ew_chain(cuda_ctx, cgraph, i);
 }
 

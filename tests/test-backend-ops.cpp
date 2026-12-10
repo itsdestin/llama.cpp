@@ -6631,6 +6631,53 @@ struct test_ssm_conv_state : public test_case {
 // the gated delta net of a recurrent layer and its inputs (build_recurrent_attn), with the nodes in the order of the
 // CUDA graph_optimize: q, k = rms_norm + scale of the conv output, the gate = softplus(alpha + dt)*a, beta = sigmoid
 // of its logits, the gdn, then the store of the new state and, with replay rollback, of the inputs
+// WHY: the fused hc_up launch (hc-up-fused.cu: SCALE+SILU, up matmul, gated mean) must match the unfused node chain it replaces
+struct test_hc_up_fused : public test_case {
+    const ggml_type t_di, t_up;
+    const int64_t n_embd, n_lo;
+    const int n_layers;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "HC_UP_FUSED"; }
+    bool run_whole_graph() override { return true; }
+    std::string vars() override { return VARS_TO_STR5(t_di, t_up, n_embd, n_lo, n_layers); }
+    double max_nmse_err() override { return 5e-4; }
+    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return 0; }
+
+    test_hc_up_fused(ggml_type t_di = GGML_TYPE_Q8_0, ggml_type t_up = GGML_TYPE_Q8_0, int64_t n_embd = 512, int64_t n_lo = 64, int n_layers = 2)
+        : t_di(t_di), t_up(t_up), n_embd(n_embd), n_lo(n_lo), n_layers(n_layers) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t hc = 4;
+        const int64_t hc_dim = hc * n_embd;
+        ggml_tensor * res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, 1);
+        ggml_set_name(res, "x");
+        for (int l = 0; l < n_layers; ++l) {
+            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+            ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, res, 1e-6f), w_norm);
+            ggml_tensor * xn2 = ggml_reshape_2d(ctx, xn, hc_dim, 1);
+            // Qwen4 shape: one merged hc_down+hc_inject matmul, each part viewed and scaled on its own, the inject part only after the block
+            ggml_tensor * lo_inject = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, t_di, hc_dim, n_lo + hc), xn2);
+            ggml_tensor * lo     = ggml_scale(ctx, ggml_view_2d(ctx, lo_inject, n_lo, 1, lo_inject->nb[1], 0), 1.0f / hc);
+            ggml_tensor * inject = ggml_scale(ctx, ggml_view_2d(ctx, lo_inject, hc, 1, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo)), 1.0f / hc);
+            lo = ggml_silu(ctx, lo);
+            ggml_tensor * gate = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, t_up, n_lo, hc_dim), lo);
+            ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn2, n_embd, hc, 1), ggml_reshape_3d(ctx, gate, n_embd, hc, 1), 1.0f / hc);
+            // a block output of the right shape stands in for attention / MoE
+            ggml_tensor * blk = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_embd), mixed);
+            ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+            res = ggml_dsv4_hc_post(ctx, blk, res, w, nullptr);
+        }
+        ggml_set_name(res, "out");
+        return res;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -0.1f, 0.1f);
+        }
+    }
+};
+
 struct test_gdn_prologue : public test_case {
     const int64_t head_count; // k heads
     const int     v_repeat;
@@ -16832,6 +16879,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_gdn_prologue(4,  1,  3, 2, true,  false, true));
     test_cases.emplace_back(new test_gdn_prologue(2,  2,  5, 1, true,  false, false));
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  1, 1, false, false, false));
+    test_cases.emplace_back(new test_hc_up_fused(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 512, 64));
+    test_cases.emplace_back(new test_hc_up_fused(GGML_TYPE_Q8_0, GGML_TYPE_Q5_K, 512, 256));
+    test_cases.emplace_back(new test_hc_up_fused(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048, 256));
+    test_cases.emplace_back(new test_hc_up_fused(GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, 2048, 256));
     test_cases.emplace_back(new test_gdn_prologue(16, 3,  8, 1, false, false, false));
     test_cases.emplace_back(new test_gdn_prologue(4,  3,  3, 2, false, false, true));
     test_cases.emplace_back(new test_gdn_prologue(16, 3, 65, 1, false, false, false));
@@ -16883,6 +16934,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+    // hc mixer of a decode token, Qwen4 shape, 20 distinct layers (fused vs unfused hc_up, GGML_CUDA_HC_UP_FUSED)
+    test_cases.emplace_back(new test_hc_up_fused(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 2048, 256, 4));
     // MoE FFN decode block, Qwen4-35B-A3B shape, 6 distinct layers (>32 MB of experts touched per pass, no MALL residency)
 
     // WHY (profiling experiment): Qwen4-35B-A3B QSA attention shape (head 256, 2 KV heads, GQA 8,
