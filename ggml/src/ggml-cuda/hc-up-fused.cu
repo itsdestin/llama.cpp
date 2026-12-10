@@ -125,7 +125,9 @@ static int hcu_match(const ggml_cgraph * g, int lo, hcu_args * a) {
 }
 
 int ggml_cuda_try_fuse_hc_up(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph, int i) {
-    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_HC_UP_FUSED"); return !e || atoi(e) != 0; }();
+    // WHY: OFF by default. Full-model KLD vs the unfused path was 0.017 at -ub 1 although the op tests match to rounding; until the batch-1 KLD floor
+    // is known (calibration controls) it stays opt-in via GGML_CUDA_HC_UP_FUSED=1.
+    static const bool enabled = [] { const char * e = getenv("GGML_CUDA_HC_UP_FUSED"); return e && atoi(e) != 0; }();
     if (!enabled || !GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx->device].cc)) { return 0; }
     hcu_args a = {};
     const int hi = hcu_match(cgraph, i, &a);
