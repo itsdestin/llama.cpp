@@ -187,6 +187,37 @@ static bool ggml_cuda_fusion_disabled() {
     return disabled;
 }
 
+// WHY: fusions that silently stop firing (a matcher no longer sees the graph shape) cost a few percent each and were found by hand three times.
+// GGML_CUDA_FUSION_STATS=1 counts, per run, how often each fused op sequence fired and how many graphs were evaluated, and prints the table at exit,
+// so a missing line is visible by diffing two runs. Off: one cached flag test per node, no other cost.
+#include <cstdio>
+#include <mutex>
+static bool ggml_cuda_fusion_stats_on() {
+    static const bool on = ggml_cuda_env_flag("GGML_CUDA_FUSION_STATS");
+    return on;
+}
+struct ggml_cuda_fusion_stats {
+    std::mutex m; std::map<std::string, long> n; long graphs = 0;
+    ~ggml_cuda_fusion_stats() {
+        if (graphs == 0) { return; }
+        fprintf(stderr, "FUSIONSTATS graphs=%ld patterns=%zu\n", graphs, n.size());
+        for (const auto & kv : n) { fprintf(stderr, "FUSIONSTATS %-70s total=%ld per_graph=%.2f\n", kv.first.c_str(), kv.second, (double) kv.second / graphs); }
+    }
+};
+static ggml_cuda_fusion_stats & ggml_cuda_fstats() { static ggml_cuda_fusion_stats s; return s; }
+static void ggml_cuda_fusion_stats_note(const ggml_cgraph * g, int first, int skipped) {
+    std::string k;
+    for (int j = first; j <= first + skipped; ++j) {
+        const ggml_tensor * t = g->nodes[j];
+        if (ggml_cuda_is_view_or_noop(t)) { continue; }
+        if (!k.empty()) { k += "+"; }
+        k += t->op == GGML_OP_UNARY ? ggml_unary_op_name(ggml_get_unary_op(t)) : ggml_op_name(t->op);
+    }
+    k += "(" + std::to_string(skipped + 1) + ")";
+    std::lock_guard<std::mutex> lk(ggml_cuda_fstats().m);
+    ggml_cuda_fstats().n[k]++;
+}
+
 static bool ggml_cuda_p2p_enabled() {
     static const bool enabled = ggml_cuda_env_set("GGML_CUDA_P2P");
     return enabled;
@@ -3449,6 +3480,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            if (ggml_cuda_fusion_stats_on()) { std::lock_guard<std::mutex> lk(ggml_cuda_fstats().m); ggml_cuda_fstats().graphs++; }
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3510,6 +3542,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 int nodes_to_skip = (ggml_cuda_fusion_disabled() || is_concurrent_event_active) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    if (ggml_cuda_fusion_stats_on()) { ggml_cuda_fusion_stats_note(cgraph, i, nodes_to_skip); }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
