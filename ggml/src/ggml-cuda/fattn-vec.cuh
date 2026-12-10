@@ -105,8 +105,16 @@ static __global__ void flash_attn_ext_vec(
 
     const int ic0 = blockIdx.x * ncols; // Index of the Q/QKV column to work on.
 
-    const int sequence = blockIdx.z / ne02;
-    const int head = blockIdx.z - sequence*ne02;
+    // WHY (r6-ink-dec2): the Q heads of a GQA group read the same K/V rows, but the grid ran all the splits of one head before the next head,
+    // so the group's blocks were far apart in dispatch order and re-read K/V from memory (the 3-head decode ran at 143 GB/s at 64k, a
+    // 1-head one at 196). Reading the grid in dispatch order (y fastest, then z) as (head in group, split, group) puts a group's blocks next to
+    // each other, so they stream the same rows at the same time. Only the meaning of blockIdx.y/z changes, the grid is the same.
+    const int gqa_grp  = ne02 / ne12;
+    const int t_disp   = blockIdx.y + gridDim.y*blockIdx.z;
+    const int split    = (t_disp / gqa_grp) % gridDim.y;
+    const int z_head   = (t_disp / (gqa_grp*gridDim.y))*gqa_grp + t_disp % gqa_grp;
+    const int sequence = z_head / ne02;
+    const int head = z_head - sequence*ne02;
     const fattn_bias_indexed head_bias = bias_indexed ? bias.for_head(int64_t(sequence)*ne01.z, head) : bias;
     const int gqa_ratio = ne02 / ne12; // With grouped query attention there are > 1 Q matrices per K, V matrix.
     Q += s03*sequence + s02* head              + s01*ic0;
@@ -274,11 +282,11 @@ static __global__ void flash_attn_ext_vec(
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
     const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
     if constexpr (!use_kv_rows) {
-        K += blockIdx.y*nthreads * s11;
-        V += blockIdx.y*nthreads * s21;
+        K += split*nthreads * s11;
+        V += split*nthreads * s21;
     }
-    maskh += blockIdx.y*nthreads;
-    for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
+    maskh += split*nthreads;
+    for (int k_VKQ_0 = split*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
              // Increment pointers after each loop:
              K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
 
@@ -415,7 +423,7 @@ static __global__ void flash_attn_ext_vec(
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
     }
 
-    if (sinks && blockIdx.y == 0) {
+    if (sinks && split == 0) {
         const float sink = sinks[head];
 
 #pragma unroll
@@ -537,7 +545,7 @@ static __global__ void flash_attn_ext_vec(
                 if (gridDim.y == 1) {
                     dst_val = fattn_normalize(dst_val, KQ_sum[j_VKQ]);
                 }
-                dst[(((sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head)*gridDim.y + blockIdx.y)*D + i0 + tid] = dst_val;
+                dst[(((sequence*int(ne01.z) + ic0 + j_VKQ)*ne02 + head)*gridDim.y + split)*D + i0 + tid] = dst_val;
             }
         }
 
@@ -548,7 +556,7 @@ static __global__ void flash_attn_ext_vec(
     }
 
     if (gridDim.y != 1 && tid < ncols && (ncols == 1 || ic0 + tid < int(ne01.z))) {
-        dst_meta[((sequence*int(ne01.z) + ic0 + tid)*ne02 + head)*gridDim.y + blockIdx.y] = make_float2(KQ_max[tid], KQ_sum[tid]);
+        dst_meta[((sequence*int(ne01.z) + ic0 + tid)*ne02 + head)*gridDim.y + split] = make_float2(KQ_max[tid], KQ_sum[tid]);
     }
 #else
     GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, scale,
