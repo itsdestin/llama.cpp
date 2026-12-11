@@ -991,24 +991,21 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        // Skip the second 128-value half-iteration when it lies past kb0_stop (uniform across the block).
-        if (kb0 + blocks_per_iter/2 < kb0_stop) {
-            {
-                const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+        {
+            const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
 #pragma unroll
-                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
-                    tile_y[l] = by0[l];
-                }
+                tile_y[l] = by0[l];
             }
-
-            __syncthreads();
-
-            vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
-
-            __syncthreads();
         }
+
+        __syncthreads();
+
+        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+
+        __syncthreads();
     }
 
     if (fixup) {
