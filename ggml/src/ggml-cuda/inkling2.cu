@@ -334,17 +334,13 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
     GGML_ASSERT(ggml_is_contiguous(dst) && dst->ne[0] == Q && dst->ne[1] == n && dst->ne[2] == T);
     GGML_ASSERT(T <= 65535 && Q <= 65535);
 
+    const int  block_size = 192;
     const dim3 grid(Q, T, 1);
 
     // 16 byte accesses: n, the row strides and the base addresses must be multiples of 4 floats
     const bool use_vec4 = n % 4 == 0 && (stack->nb[1] | stack->nb[2] | cur->nb[2] | query->nb[1]) % 16 == 0 &&
         ((uintptr_t) stack->data | (uintptr_t) cur->data | (uintptr_t) query->data | (uintptr_t) dst->data) % 16 == 0;
-    // WHY: grid is only Q x T blocks (1-3 in decode); 1024 threads covers n/4 <= 1024 in one trip per pass instead of 3.
-    const int  vec        = use_vec4 ? 4 : 1;
-    const bool wide       = n / vec > 192 && n / vec <= 1024;
-    const int  block_size = wide ? 1024 : 192;
-    auto kernel = use_vec4 ? (wide ? depth_mix_f32<1024, 4> : depth_mix_f32<192, 4>)
-                           : (wide ? depth_mix_f32<1024, 1> : depth_mix_f32<192, 1>);
+    auto kernel = use_vec4 ? depth_mix_f32<block_size, 4> : depth_mix_f32<block_size, 1>;
 
     const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(kernel, params,
