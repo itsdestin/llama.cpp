@@ -24,6 +24,7 @@ struct gdn_replay_args {
     int64_t         st3[4]; // seq stride in floats
 
     // prologue: see ggml_cuda_gated_delta_net_prologue
+    const float4 *  pack; // per (seq, token, head): k scale, q scale, beta, g (see gdn_prologue_pack)
     float           eps;
     float           qk_scale;
     const float *   dt;
@@ -37,6 +38,39 @@ static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, co
     tmp += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
     tmp = warp_reduce_sum<32>(tmp);
     return rsqrtf(tmp / 128 + eps);
+}
+
+// WHY: the prologue's per-token scalars (the q and k norm scales, the beta sigmoid and the g softplus) depend on the
+// token and the head only, but the serial kernel computed them in every one of the 32 warps of a head and in front of
+// the state chain (two warp reductions plus a ~100-instruction scalar log1pf/expf chain per token). One pass over the
+// tokens computes each of them once; the kernel then reads four floats. Same expressions, so the same rounding.
+static __global__ void gdn_prologue_pack(const float * q, const float * k, const float * alpha, const float * beta,
+                                         const float * dt, const float * a, float4 * pack,
+                                         int64_t H, int64_t n_tokens,
+                                         int64_t sq1, int64_t sq2, int64_t sq3,
+                                         int64_t sb1, int64_t sb2, int64_t sb3,
+                                         const uint3 neqk1_magic, const uint3 rq3_magic, float eps) {
+    const int      lane     = threadIdx.x;
+    const int64_t  t        = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const uint32_t iq3      = fastdiv(sequence, rq3_magic);
+
+    for (int h = threadIdx.y; h < H; h += blockDim.y) {
+        const uint32_t iq1 = fastmodulo(h, neqk1_magic);
+        const float * q_t = q + iq3 * sq3 + t * sq2 + iq1 * sq1;
+        const float * k_t = k + iq3 * sq3 + t * sq2 + iq1 * sq1;
+
+        const float scale_k = gdn_rms_norm_scale(k_t, lane, eps);
+        const float scale_q = gdn_rms_norm_scale(q_t, lane, eps);
+
+        if (lane == 0) {
+            const int64_t gb_offset = sequence * sb3 + t * sb2 + h * sb1;
+            const float beta_val = 1.0f / (1.0f + expf(-beta[gb_offset]));
+            const float alpha_v  = alpha[gb_offset] + dt[h];
+            const float g_log    = ((alpha_v > 20.0f) ? alpha_v : log1pf(expf(alpha_v))) * a[h];
+            pack[((int64_t) sequence * n_tokens + t) * H + h] = make_float4(scale_k, scale_q, beta_val, g_log);
+        }
+    }
 }
 
 // prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
@@ -183,8 +217,22 @@ gated_delta_net_cuda(const float * q,
 
         if constexpr (prologue) {
             // each step rounds as the op it stands for
-            const float scale_k = gdn_rms_norm_scale(k_t, lane, rep.eps);
-            const float scale_q = gdn_rms_norm_scale(q_t, lane, rep.eps);
+            float scale_k;
+            float scale_q;
+            if (rep.pack != nullptr) {
+                const float4 p = rep.pack[((int64_t) sequence * n_tokens + t) * H + h_idx];
+                scale_k = p.x;
+                scale_q = p.y;
+                beta_val = p.z;
+                g_log    = p.w;
+            } else {
+                // few tokens (decode, MTP verify): a separate pass would cost more than it saves
+                scale_k = gdn_rms_norm_scale(k_t, lane, rep.eps);
+                scale_q = gdn_rms_norm_scale(q_t, lane, rep.eps);
+                beta_val = 1.0f / (1.0f + expf(-beta_val));
+                const float alpha = g_log + rep.dt[h_idx];
+                g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
+            }
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
                 k_reg[r]  = scale_k * k_reg[r];
@@ -192,11 +240,6 @@ gated_delta_net_cuda(const float * q,
                 q_reg[r]  = scale_q * q_reg[r];
                 q_reg[r] *= rep.qk_scale;
             }
-
-            beta_val = 1.0f / (1.0f + expf(-beta_val));
-
-            const float alpha = g_log + rep.dt[h_idx];
-            g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
         }
 
         if constexpr (replay && !KDA) {
@@ -309,6 +352,153 @@ gated_delta_net_cuda(const float * q,
         for (int r = 0; r < rows_per_lane; r++) {
             const int i          = r * lanes_per_col + lane_in_col;
             state[col * S_v + i] = s_shard[r];
+        }
+    }
+}
+
+// Prompt-batch kernel for S_v 128 without KDA and without replay, fed by gdn_prologue_pack.
+// Approach of GdnPrefillKernel in Gufo (Copyright (c) 2026 gufo contributors, MIT): the token loop is serial and barrier-free
+// inside a lane group, a state row lives in 4 lanes x 32 keys (so a reduction is two shuffles), the q/k/v rows of a window of tokens
+// are staged once per block through LDS (not re-read by every column), and the output row comes from the decayed state:
+//   u = (g S) k, p = (g S) q, delta = (v - u) beta, S' = g S + k delta, out = (p + delta (k . q)) scale   (no second pass over S).
+// WHY a block owns WAVES*16 rows of one head: rows of the delta rule are independent, so a head can be split over blocks at the price
+// of staging its q/k twice; WAVES also is the number of tokens staged per window (one wave per token).
+template <int WAVES, int R>
+static __global__ void __launch_bounds__(WAVES * 32) gdn_prefill_serial(
+        const float * q, const float * k, const float * v, const float4 * pack, const float * curr_state, float * dst, float * state,
+        int64_t H, int64_t n_tokens, int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
+        const uint3 neqk1_magic, const uint3 rq3_magic, float scale, float qk_scale) {
+    constexpr int D  = 128;
+    constexpr int W  = WAVES;
+    const int h    = blockIdx.x;
+    const int seq  = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int wave = threadIdx.y;
+    const int seg  = lane & 3;  // the 32 keys of this lane: float4 chunks seg, seg + 4, ... of the row
+    const int grp  = lane >> 2; // row within a group of 8
+
+    const uint32_t iq1 = fastmodulo(h, neqk1_magic);
+    const uint32_t iq3 = fastdiv(seq, rq3_magic);
+    const float * qb = q + iq3 * sq3 + iq1 * sq1;
+    const float * kb = k + iq3 * sq3 + iq1 * sq1;
+    const float * vb = v + seq * sv3 + h * sv1;
+
+    // per window: scaled k and q, v, and (beta, decay, k.q)
+    __shared__ float4 s_q[2][W][32];
+    __shared__ float4 s_k[2][W][32];
+    __shared__ float4 s_v[2][W][32];
+    __shared__ float4 s_sc[2][W];
+
+    int row[R];
+    float4 st[R][8];
+    const float * s_in = curr_state + ((int64_t) seq * H + h) * D * D;
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) {
+        row[rr] = (blockIdx.z * W + wave) * (8 * R) + rr * 8 + grp;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            st[rr][i] = *(const float4 *) (s_in + (int64_t) row[rr] * D + (i * 4 + seg) * 4);
+        }
+    }
+
+    const int n_windows = (int) ((n_tokens + W - 1) / W);
+    float4 rq, rk, rv, rp;
+
+    // wave `wave` stages token `wave` of a window: lane = float4 of the row
+    const auto load = [&](int w) {
+        const int64_t t = (int64_t) w * W + wave;
+        rq = rk = rv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        rp = make_float4(0.0f, 0.0f, 1.0f, 0.0f);
+        if (t < n_tokens) {
+            rq = *(const float4 *) (qb + t * sq2 + lane * 4);
+            rk = *(const float4 *) (kb + t * sq2 + lane * 4);
+            rv = *(const float4 *) (vb + t * sv2 + lane * 4);
+            rp = pack[((int64_t) seq * n_tokens + t) * H + h];
+        }
+    };
+    const auto commit = [&](int b) {
+        // as the unfused ops round: (scale * x) * qk_scale
+        float4 kk, qq;
+        kk.x = (rp.x * rk.x) * qk_scale; kk.y = (rp.x * rk.y) * qk_scale; kk.z = (rp.x * rk.z) * qk_scale; kk.w = (rp.x * rk.w) * qk_scale;
+        qq.x = (rp.y * rq.x) * qk_scale; qq.y = (rp.y * rq.y) * qk_scale; qq.z = (rp.y * rq.z) * qk_scale; qq.w = (rp.y * rq.w) * qk_scale;
+        s_k[b][wave][lane] = kk;
+        s_q[b][wave][lane] = qq;
+        s_v[b][wave][lane] = rv;
+        float kq = kk.x * qq.x + kk.y * qq.y + kk.z * qq.z + kk.w * qq.w;
+        kq = warp_reduce_sum<32>(kq);
+        if (lane == 0) {
+            s_sc[b][wave] = make_float4(rp.z, expf(rp.w), kq, 0.0f);
+        }
+    };
+
+    load(0);
+    commit(0);
+    __syncthreads();
+
+    for (int w = 0; w < n_windows; ++w) {
+        const int b = w & 1;
+        if (w + 1 < n_windows) {
+            load(w + 1);
+        }
+        const int n_in = (int) min((int64_t) W, n_tokens - (int64_t) w * W);
+        for (int tl = 0; tl < n_in; ++tl) {
+            const float4 sc = s_sc[b][tl];
+            const float decay = sc.y;
+            float u[R], p[R];
+            float4 kc[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float4 qv = s_q[b][tl][i * 4 + seg];
+                kc[i] = s_k[b][tl][i * 4 + seg];
+#pragma unroll
+                for (int rr = 0; rr < R; ++rr) {
+                    float4 & x = st[rr][i];
+                    x.x *= decay; x.y *= decay; x.z *= decay; x.w *= decay;
+                    if (i == 0) {
+                        u[rr] = x.x * kc[i].x;
+                        p[rr] = x.x * qv.x;
+                    } else {
+                        u[rr] = fmaf(x.x, kc[i].x, u[rr]);
+                        p[rr] = fmaf(x.x, qv.x, p[rr]);
+                    }
+                    u[rr] = fmaf(x.y, kc[i].y, u[rr]); p[rr] = fmaf(x.y, qv.y, p[rr]);
+                    u[rr] = fmaf(x.z, kc[i].z, u[rr]); p[rr] = fmaf(x.z, qv.z, p[rr]);
+                    u[rr] = fmaf(x.w, kc[i].w, u[rr]); p[rr] = fmaf(x.w, qv.w, p[rr]);
+                }
+            }
+            const float * vrow = (const float *) s_v[b][tl];
+            const int64_t t = (int64_t) w * W + tl;
+#pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                u[rr] += ggml_cuda_shfl_xor(u[rr], 1, 32);
+                p[rr] += ggml_cuda_shfl_xor(p[rr], 1, 32);
+                u[rr] += ggml_cuda_shfl_xor(u[rr], 2, 32);
+                p[rr] += ggml_cuda_shfl_xor(p[rr], 2, 32);
+                const float delta = (vrow[row[rr]] - u[rr]) * sc.x;
+                if (seg == 0) {
+                    dst[((seq * n_tokens + t) * H + h) * D + row[rr]] = fmaf(delta, sc.z, p[rr]) * scale;
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    st[rr][i].x = fmaf(delta, kc[i].x, st[rr][i].x);
+                    st[rr][i].y = fmaf(delta, kc[i].y, st[rr][i].y);
+                    st[rr][i].z = fmaf(delta, kc[i].z, st[rr][i].z);
+                    st[rr][i].w = fmaf(delta, kc[i].w, st[rr][i].w);
+                }
+            }
+        }
+        if (w + 1 < n_windows) {
+            commit(b ^ 1);
+        }
+        __syncthreads();
+    }
+
+    float * s_out = state + ((int64_t) seq * H + h) * D * D;
+#pragma unroll
+    for (int rr = 0; rr < R; ++rr) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            *(float4 *) (s_out + (int64_t) row[rr] * D + (i * 4 + seg) * 4) = st[rr][i];
         }
     }
 }
@@ -559,6 +749,26 @@ static void ggml_cuda_op_gated_delta_net_impl(
         rep.qk_scale = pro->qk_scale;
         rep.dt       = pro->dt;
         rep.a        = pro->a;
+        // the separate pass pays off from a few dozen tokens on
+        ggml_cuda_pool_alloc<float4> pack(ctx.pool(), n_tokens >= 32 ? n_tokens * n_seqs * H : 0);
+        if (n_tokens >= 32) {
+            gdn_prologue_pack<<<dim3(n_tokens, n_seqs), dim3(32, 4), 0, stream>>>(
+                q_d, k_d, g_d, b_d, pro->dt, pro->a, pack.get(), H, n_tokens, sq1, sq2, sq3, sb1, sb2, sb3,
+                init_fastdiv_values(neqk1), init_fastdiv_values(rq3), pro->eps);
+            rep.pack = pack.get();
+        }
+        // WHY RDNA3.5 only: the token-serial prefill kernel was written and validated on gfx1151 alone. Every other GPU keeps the
+        // generic kernel below (same maths), so NVIDIA, RDNA2/3/4 and the rest are not exposed to a path nobody measured there.
+        if (GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc) && !src_pend && rep.pack != nullptr && sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0 && sv1 % 4 == 0 && sv2 % 4 == 0 &&
+                sv3 % 4 == 0 && (uintptr_t) q_d % 16 == 0 && (uintptr_t) k_d % 16 == 0 && (uintptr_t) v_d % 16 == 0 &&
+                (uintptr_t) s_d % 16 == 0 && (uintptr_t) state_d % 16 == 0) {
+            // WHY 4 waves x 2 rows per lane: measured (quiet machine, 3 passes pp2048 ub512) 186 ms, vs 222 ms for 1 row per lane
+            // (more waves, more LDS reads per FMA) and 250 ms for 2 waves x 1 row.
+            gdn_prefill_serial<4, 2><<<dim3(H, n_seqs, S_v / (8 * 2 * 4)), dim3(32, 4), 0, stream>>>(
+                q_d, k_d, v_d, rep.pack, s_d, dst_d, state_d, H, n_tokens, sq1, sq2, sq3, sv1, sv2, sv3,
+                init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale, rep.qk_scale);
+            return;
+        }
         if (src_pend) {
             launch_gated_delta_net<false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
