@@ -6,6 +6,8 @@
 #include <cmath>
 #include <vector>
 #include <cstdint>
+#include <cstring>
+#include <algorithm>
 #include "ggml.h"
 #include "../ggml/src/ggml-cuda/mmid-wmma-decode.cuh"
 
@@ -40,6 +42,17 @@ static int check(ggml_type t, const char * name, int K, int rows) {
             for (int kb = 0; kb < 2; ++kb) {
                 mmid_v16h lo, hi;
                 wq.decode(cur, s, kb, lo, hi);
+                // WHY: RDNA4 lanes decode only part lane/16 of each fragment (decode<2>); it must be bit-identical to that half of the full one.
+                for (int part = 0; part < 2; ++part) {
+                    mmid_v8h lo2, hi2;
+                    wq.template decode<2>(cur, s, kb, lo2, hi2, part);
+                    for (int e = 0; e < 8; ++e) {
+                        const _Float16 a0 = lo2[e], b0 = lo[8 * part + e], a1 = hi2[e], b1 = hi[8 * part + e];
+                        if (memcmp(&a0, &b0, 2) || memcmp(&a1, &b1, 2)) {
+                            if (bad++ < 5) printf("  %s row %d stage %d kb %d part %d e %d: half-fragment differs\n", name, r, s, kb, part, e);
+                        }
+                    }
+                }
                 float bmax = 0; for (int e = 0; e < 32; ++e) bmax = std::max(bmax, fabsf(ref[s * 64 + kb * 32 + e]));
                 for (int e = 0; e < 32; ++e) {
                     const float got = (float) (e < 16 ? lo[e] : hi[e - 16]) * mmid_out_scale<W>::v;

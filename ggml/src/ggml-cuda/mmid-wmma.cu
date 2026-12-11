@@ -1,4 +1,8 @@
-// RDNA3.5 (gfx1151) F16-WMMA GEMM for quantized weights at prefill batch sizes.
+// AMD RDNA F16-WMMA GEMM for quantized weights at prefill batch sizes (tuned on RDNA3.5 / gfx1151).
+//
+// All matrix-core work goes through ggml_cuda_mma (mma.cuh): A/B are tile<16, 8, half2, get_input_data_layout()> and C is
+// tile<16, 16, float, DATA_LAYOUT_J_MAJOR>, so one source compiles for RDNA3/3.5 (WMMA256: every lane holds all 16 K values of its row)
+// and RDNA4 (WMMA128: lane half h holds K 8h..8h+7). Blocks are dim3(32, 8): threadIdx.x is the lane, as mma.cuh's get_i/get_j expect.
 //
 // Two clean, unified kernels sharing the verified weight decoders in mmid-wmma-decode.cuh:
 //  1) Dense 2D-blocked WMMA (dense_wmma_kernel):
@@ -23,6 +27,7 @@
 #include "convert.cuh"
 #include "unary.cuh"
 #include "fusion.cuh"
+#include "mma.cuh"
 
 #if defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "mmid-wmma-decode.cuh"
@@ -44,9 +49,29 @@ static int wmma_type_id(ggml_type t) {
     }
 }
 
-#if defined(AMD_WMMA_256B_AVAILABLE)
-typedef float v8f __attribute__((ext_vector_type(8)));
-#endif
+using namespace ggml_cuda_mma;
+
+// WHY tiles instead of raw __builtin_amdgcn_wmma_*: the lane layout (which K values and which output rows a lane holds) differs between
+// RDNA3 and RDNA4; the tile types carry it, so the kernels below never hardcode it.
+using wmma_ab = tile<16, 8, half2, get_input_data_layout()>; // 16 rows x 16 K halves (A: weight rows, B: tokens)
+using wmma_c  = tile<16, 16, float, DATA_LAYOUT_J_MAJOR>;    // C element l of a lane: weight row get_i(l), token get_j(l)
+
+// Fill an A/B tile from LDS. chunk(i, c) points at the 16-byte K chunk c (K halves 8c..8c+7 of the K16 slice) of tile row i.
+// RDNA3 lanes take both chunks of their row, RDNA4 lanes only chunk lane / 16.
+template <typename F>
+static __device__ __forceinline__ void wmma_load_chunks(wmma_ab & t, F && chunk) {
+#pragma unroll
+    for (int l0 = 0; l0 < wmma_ab::ne; l0 += 4) {
+        ggml_cuda_memcpy_1<16>(t.x + l0, chunk(wmma_ab::get_i(l0), wmma_ab::get_j(l0) / 4));
+    }
+}
+
+// Copy a register-decoded weight fragment into an A tile (mmid_frag<NW> already holds exactly the K values this lane needs).
+template <typename frag_t>
+static __device__ __forceinline__ void wmma_from_frag(wmma_ab & t, const frag_t & f) {
+    static_assert(sizeof(frag_t) == sizeof(t.x), "decoded fragment does not match the WMMA A tile");
+    __builtin_memcpy(t.x, &f, sizeof(t.x));
+}
 
 // =================================================================================================
 // 1. Dense 2D-blocked F16-WMMA kernel
@@ -114,7 +139,7 @@ __device__ __forceinline__ uint4 load_f32x8_as_f16(const float * p) {
 // Uses Gufo's exact XOR-swizzled [BM][4] / [BN][4] uint4 LDS layout (24,576 B) and BK=1.
 template <bool DIRECT_F32>
 __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dense_wmma_args a) {
-#if defined(AMD_WMMA_256B_AVAILABLE)
+#if defined(AMD_WMMA_AVAILABLE)
     constexpr int BM = 256;
     constexpr int BN = 128;
     constexpr int WM = 4;
@@ -144,11 +169,9 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
         return;
     }
 
-    const int tid      = threadIdx.x;
-    const int wave     = tid >> 5;
-    const int lane     = tid & 31;
-    const int sub_lane = lane & 15;
-    const int half_id  = lane >> 4;
+    const int lane     = threadIdx.x;
+    const int wave     = threadIdx.y;
+    const int tid      = wave * 32 + lane;
     const int wave_row = wave / WN; // 0..3
     const int wave_tok = wave % WN; // 0..1
 
@@ -217,14 +240,7 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
         s_b[b_tok][swizzle(b_tok, b_c0 + 1)] = b_reg[1];
     };
 
-    v8f acc[W_MT][W_NT];
-#pragma unroll
-    for (int i = 0; i < W_MT; ++i) {
-#pragma unroll
-        for (int j = 0; j < W_NT; ++j) {
-            acc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
-        }
-    }
+    wmma_c acc[W_MT][W_NT]; // zero-initialized
 
     const int num_kb = (int) (a.K / 32);
     fetch(0);
@@ -242,21 +258,24 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     // 3*16 = 48 blocks (2.4/WGP). So route M > 512 to 256x128 and M <= 512 to 128x128.
 #pragma unroll
         for (int kh = 0; kh < 2; ++kh) {
-            mmid_v16h af[W_MT];
+            wmma_ab af[W_MT];
 #pragma unroll
             for (int i = 0; i < W_MT; ++i) {
-                const int row = (wave_row * W_MT + i) * 16 + sub_lane;
-                const u4x2 au = { s_a[row][swizzle(row, kh * 2 + 0)], s_a[row][swizzle(row, kh * 2 + 1)] };
-                af[i] = __builtin_bit_cast(mmid_v16h, au);
+                wmma_load_chunks(af[i], [&](int r, int c) {
+                    const int row = (wave_row * W_MT + i) * 16 + r;
+                    return &s_a[row][swizzle(row, kh * 2 + c)];
+                });
             }
 #pragma unroll
             for (int j = 0; j < W_NT; ++j) {
-                const int t = (wave_tok * W_NT + j) * 16 + sub_lane;
-                const u4x2 bu = { s_b[t][swizzle(t, kh * 2 + 0)], s_b[t][swizzle(t, kh * 2 + 1)] };
-                const mmid_v16h bf = __builtin_bit_cast(mmid_v16h, bu);
+                wmma_ab bf;
+                wmma_load_chunks(bf, [&](int r, int c) {
+                    const int t = (wave_tok * W_NT + j) * 16 + r;
+                    return &s_b[t][swizzle(t, kh * 2 + c)];
+                });
 #pragma unroll
                 for (int i = 0; i < W_MT; ++i) {
-                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[i], bf, acc[i][j]);
+                    mma(acc[i][j], af[i], bf);
                 }
             }
         }
@@ -279,9 +298,9 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
                 continue;
             }
 #pragma unroll
-            for (int l = 0; l < 8; ++l) {
-                tile_scratch[sub_lane * EPI_STRIDE + 2 * l + half_id]      = acc[i][j][l];
-                tile_scratch[sub_lane * EPI_STRIDE + 16 + 2 * l + half_id] = acc[i + 1][j][l];
+            for (int l = 0; l < wmma_c::ne; ++l) {
+                tile_scratch[wmma_c::get_j(l) * EPI_STRIDE + wmma_c::get_i(l)]      = acc[i][j].x[l];
+                tile_scratch[wmma_c::get_j(l) * EPI_STRIDE + 16 + wmma_c::get_i(l)] = acc[i + 1][j].x[l];
             }
             __builtin_amdgcn_wave_barrier();
 
@@ -310,14 +329,14 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
 #else
     GGML_UNUSED(a);
     NO_DEVICE_CODE;
-#endif // defined(AMD_WMMA_256B_AVAILABLE)
+#endif // defined(AMD_WMMA_AVAILABLE)
 }
 
 // Generic 128-physical-row 2D-blocked dense kernel (handles all 7 quant formats and paired gate+up+GLU).
 // BM_OUT: 128 plain or 64 paired; WM=4 x WN=2 waves; 16.5 KB LDS; ZERO scratch spills.
 template <int TYPE, int BM_OUT, bool PAIRED, bool DIRECT_F32>
 __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a) {
-#if defined(AMD_WMMA_256B_AVAILABLE)
+#if defined(AMD_WMMA_AVAILABLE)
     using W = mmid_wq<TYPE>;
     constexpr float OUT_SCALE = mmid_out_scale<W>::v;
 
@@ -354,11 +373,9 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
         return;
     }
 
-    const int tid      = threadIdx.x;
-    const int wave     = tid >> 5;
-    const int lane     = tid & 31;
-    const int m16      = lane & 15;
-    const int half_id  = lane >> 4;
+    const int lane     = threadIdx.x;
+    const int wave     = threadIdx.y;
+    const int tid      = wave * 32 + lane;
     const int wave_row = wave / WN; // 0..3
     const int wave_tok = wave % WN; // 0..1
 
@@ -380,22 +397,12 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
         b_slot[i] = sub * B_STRIDE + t;
     }
 
-    v8f acc_u[W_MT][W_NT];
-    v8f acc_g[PAIRED ? W_MT : 1][PAIRED ? W_NT : 1];
-#pragma unroll
-    for (int im = 0; im < W_MT; ++im) {
-#pragma unroll
-        for (int in = 0; in < W_NT; ++in) {
-            acc_u[im][in] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
-            if constexpr (PAIRED) {
-                acc_g[im][in] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
-            }
-        }
-    }
+    wmma_c acc_u[W_MT][W_NT];                               // zero-initialized
+    wmma_c acc_g[PAIRED ? W_MT : 1][PAIRED ? W_NT : 1];
 
-    const int a_row_base_u = (PAIRED ? BM_OUT : 0) + wave_row * (W_MT * 16) + m16;
-    const int a_row_base_g = wave_row * (W_MT * 16) + m16;
-    const int b_tok_base   = wave_tok * (W_NT * 16) + m16;
+    const int a_row_base_u = (PAIRED ? BM_OUT : 0) + wave_row * (W_MT * 16);
+    const int a_row_base_g = wave_row * (W_MT * 16);
+    const int b_tok_base   = wave_tok * (W_NT * 16);
 
     const int ns = (int) (a.K / 64);
     typename W::raw raw_cur{};
@@ -424,20 +431,17 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
         for (int kh = 0; kh < 2; ++kh) {
 #pragma unroll
             for (int in = 0; in < W_NT; ++in) {
-                const int col = b_tok_base + in * 16;
-                const u4x2 bu = { s_b[(kh * 2 + 0) * B_STRIDE + col], s_b[(kh * 2 + 1) * B_STRIDE + col] };
-                const mmid_v16h bf = __builtin_bit_cast(mmid_v16h, bu);
+                wmma_ab bf;
+                wmma_load_chunks(bf, [&](int i, int c) { return &s_b[(kh * 2 + c) * B_STRIDE + b_tok_base + in * 16 + i]; });
 #pragma unroll
                 for (int im = 0; im < W_MT; ++im) {
-                    const int row = a_row_base_u + im * 16;
-                    const u4x2 au = { s_a[(kh * 2 + 0) * A_STRIDE + row], s_a[(kh * 2 + 1) * A_STRIDE + row] };
-                    const mmid_v16h af = __builtin_bit_cast(mmid_v16h, au);
-                    acc_u[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bf, acc_u[im][in]);
+                    wmma_ab af;
+                    wmma_load_chunks(af, [&](int i, int c) { return &s_a[(kh * 2 + c) * A_STRIDE + a_row_base_u + im * 16 + i]; });
+                    mma(acc_u[im][in], af, bf);
                     if constexpr (PAIRED) {
-                        const int row_g = a_row_base_g + im * 16;
-                        const u4x2 gu = { s_a[(kh * 2 + 0) * A_STRIDE + row_g], s_a[(kh * 2 + 1) * A_STRIDE + row_g] };
-                        const mmid_v16h gf = __builtin_bit_cast(mmid_v16h, gu);
-                        acc_g[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(gf, bf, acc_g[im][in]);
+                        wmma_ab gf;
+                        wmma_load_chunks(gf, [&](int i, int c) { return &s_a[(kh * 2 + c) * A_STRIDE + a_row_base_g + im * 16 + i]; });
+                        mma(acc_g[im][in], gf, bf);
                     }
                 }
             }
@@ -515,18 +519,13 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
             if (t0 >= (int) a.N) {
                 continue;
             }
-            if constexpr (PAIRED) {
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const float val = ggml_cuda_op_glu_single(
-                        a.glu_op, acc_g[im][in][i] * f_gate, acc_u[im][in][i] * f_up, a.glu_limit);
-                    wave_epi[m16 * EPI_STRIDE + 2 * i + half_id] = val;
+            for (int l = 0; l < wmma_c::ne; ++l) {
+                float val = acc_u[im][in].x[l] * f_up;
+                if constexpr (PAIRED) {
+                    val = ggml_cuda_op_glu_single(a.glu_op, acc_g[im][in].x[l] * f_gate, val, a.glu_limit);
                 }
-            } else {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    wave_epi[m16 * EPI_STRIDE + 2 * i + half_id] = acc_u[im][in][i] * f_up;
-                }
+                wave_epi[wmma_c::get_j(l) * EPI_STRIDE + wmma_c::get_i(l)] = val;
             }
             __builtin_amdgcn_wave_barrier();
 
@@ -553,7 +552,7 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
 #else
     GGML_UNUSED(a);
     NO_DEVICE_CODE;
-#endif // defined(AMD_WMMA_256B_AVAILABLE)
+#endif // defined(AMD_WMMA_AVAILABLE)
 }
 
 template <int TYPE, bool PAIRED, bool DIRECT_F32>
@@ -564,16 +563,16 @@ static void launch_dense_impl(const dense_wmma_args & a, cudaStream_t stream) {
         // keep narrow M (e.g. hc_down M=320, M=512) on 128x128 for 2x more threadblocks.
         if (a.M >= 1024) {
             constexpr int BM = 256;
-            dense_q8_0_256x128_wmma_kernel<DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
+            dense_q8_0_256x128_wmma_kernel<DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), dim3(32, 8), 0, stream>>>(a);
             return;
         }
     }
     if constexpr (PAIRED) {
         constexpr int BM = 64;
-        dense_wmma_kernel<TYPE, BM, true, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
+        dense_wmma_kernel<TYPE, BM, true, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), dim3(32, 8), 0, stream>>>(a);
     } else {
         constexpr int BM = 128;
-        dense_wmma_kernel<TYPE, BM, false, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
+        dense_wmma_kernel<TYPE, BM, false, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), dim3(32, 8), 0, stream>>>(a);
     }
 }
 
@@ -615,9 +614,21 @@ struct mmid_wmma_args {
     float glu_limit;
 };
 
+// Paired (gate+up+GLU) routed tiles put gate and up rows in one 16-row A tile; C elements l and l + ne/2 of a lane must then be the gate
+// and up value of the same output row, which fixes which A rows are gate rows and where each one lands.
+#if defined(AMD_WMMA_128B_AVAILABLE)
+// C element l of lane half h is A row 8h + l: gate rows 0-3 / 8-11, up rows 4-7 / 12-15.
+static __device__ __forceinline__ bool mmid_paired_is_gate(const int m) { return (m & 4) == 0; }
+static __device__ __forceinline__ int  mmid_paired_out(const int m)     { return (m & 3) | ((m >> 3) << 2); }
+#else
+// C element l of lane half h is A row 2l + h: gate rows 0-7, up rows 8-15.
+static __device__ __forceinline__ bool mmid_paired_is_gate(const int m) { return m < 8; }
+static __device__ __forceinline__ int  mmid_paired_out(const int m)     { return m & 7; }
+#endif // defined(AMD_WMMA_128B_AVAILABLE)
+
 template <int TYPE, bool PAIRED>
 __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) {
-#if defined(AMD_WMMA_256B_AVAILABLE)
+#if defined(AMD_WMMA_AVAILABLE)
     using W = mmid_wq<TYPE>;
     constexpr float OUT_SCALE = mmid_out_scale<W>::v;
     constexpr int ROWS = PAIRED ? 64 : 128;
@@ -639,15 +650,17 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
     __shared__ uint4 s_lds[ACT_UINT4 > EPI_UINT4 ? ACT_UINT4 : EPI_UINT4];
     uint4 * s_act = s_lds;
 
-    const int tid     = threadIdx.x;
-    const int wave    = tid >> 5;
-    const int lane    = tid & 31;
-    const int m16     = lane & 15;
-    const int half_id = lane >> 4;
+    const int lane    = threadIdx.x;
+    const int wave    = threadIdx.y;
+    const int tid     = wave * 32 + lane;
+    const int m16     = wmma_ab::get_i(0); // the A row (weight row) this lane decodes
+    // WHY NW/part: RDNA3 lanes need all 16 K values of each fragment (NW = 4), RDNA4 lanes only the 8 starting at K 8*part (NW = 2).
+    constexpr int NW   = wmma_ab::ne / 2;
+    const int     part = wmma_ab::get_j(0) / 4;
     const int row0    = blockIdx.x * ROWS + wave * RPW;
-    const int row     = row0 + (PAIRED ? (m16 & 7) : m16);
+    const int row     = row0 + (PAIRED ? mmid_paired_out(m16) : m16);
     const bool row_live = row < a.M;
-    const char * xw = (PAIRED && m16 < 8 ? a.x_gate : a.x)
+    const char * xw = (PAIRED && mmid_paired_is_gate(m16) ? a.x_gate : a.x)
         + (size_t) expert * a.nb02
         + (size_t) (row_live ? row : a.M - 1) * a.nb01;
 
@@ -667,11 +680,7 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
         a_data[i] = make_uint4(0, 0, 0, 0);
     }
 
-    v8f acc[MMID_NT];
-#pragma unroll
-    for (int j = 0; j < MMID_NT; ++j) {
-        acc[j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
-    }
+    wmma_c acc[MMID_NT]; // zero-initialized
 
     const int ns = (int) (a.K / 64);
     typename W::raw raw0{}, raw1{};
@@ -702,25 +711,23 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
         for (int kb = 0; kb < 2; ++kb) {
-            mmid_v16h lo, hi;
-            wq.decode(cur, s, kb, lo, hi);
+            mmid_frag<NW> lo, hi;
+            wq.template decode<NW>(cur, s, kb, lo, hi, part);
+            wmma_ab a_lo, a_hi;
+            wmma_from_frag(a_lo, lo);
+            wmma_from_frag(a_hi, hi);
 #pragma unroll
             for (int j = 0; j < MMID_NT; ++j) {
                 asm volatile("" ::: "memory");
                 if (j >= live) {
                     continue;
                 }
-                const uint4 * frag = s_act + (kb * 4) * MMID_ACT_STRIDE + j * 16 + m16;
-                uint4 b[4];
-#pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    b[q] = frag[q * MMID_ACT_STRIDE];
-                }
-                mmid_v16h b_lo, b_hi;
-                __builtin_memcpy(&b_lo, &b[0], 32);
-                __builtin_memcpy(&b_hi, &b[2], 32);
-                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(lo, b_lo, acc[j]);
-                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(hi, b_hi, acc[j]);
+                // activations: K32 block kb is LDS planes 4kb..4kb+3 (8 halves each), column = token
+                wmma_ab b_lo, b_hi;
+                wmma_load_chunks(b_lo, [&](int i, int c) { return s_act + (kb * 4 + c)     * MMID_ACT_STRIDE + j * 16 + i; });
+                wmma_load_chunks(b_hi, [&](int i, int c) { return s_act + (kb * 4 + 2 + c) * MMID_ACT_STRIDE + j * 16 + i; });
+                mma(acc[j], a_lo, b_lo);
+                mma(acc[j], a_hi, b_hi);
             }
         }
         __syncthreads();
@@ -742,18 +749,19 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
             if (j >= live) {
                 continue;
             }
-            const int t = j * 16 + m16;
+            const int t = j * 16 + wmma_c::get_j(0);
             if (t >= ntok) {
                 continue;
             }
             float * out = a.dst + (int64_t) a.ids_dst[col_low + t] * a.stride_col_dst;
+            // elements l (gate) and l + ne/2 (up) of this lane belong to the same output row
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int r = row0 + 2 * i + half_id;
+            for (int l = 0; l < wmma_c::ne / 2; ++l) {
+                const int r = row0 + mmid_paired_out(wmma_c::get_i(l));
                 if (r >= a.M) {
                     continue;
                 }
-                out[r] = ggml_cuda_op_glu_single(a.glu_op, acc[j][i] * f_gate, acc[j][i + 4] * f_up, a.glu_limit);
+                out[r] = ggml_cuda_op_glu_single(a.glu_op, acc[j].x[l] * f_gate, acc[j].x[l + wmma_c::ne / 2] * f_up, a.glu_limit);
             }
         }
         return;
@@ -775,8 +783,8 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
                 continue;
             }
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                s_out[(jj * 16 + m16) * EPI_STRIDE + wave * RPW + 2 * i + half_id] = acc[j][i] * f_up;
+            for (int l = 0; l < wmma_c::ne; ++l) {
+                s_out[(jj * 16 + wmma_c::get_j(l)) * EPI_STRIDE + wave * RPW + wmma_c::get_i(l)] = acc[j].x[l] * f_up;
             }
         }
         __syncthreads();
@@ -804,15 +812,15 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
 #else
     GGML_UNUSED(a);
     NO_DEVICE_CODE;
-#endif // defined(AMD_WMMA_256B_AVAILABLE)
+#endif // defined(AMD_WMMA_AVAILABLE)
 }
 
 template <int TYPE>
 static void launch_mmid(const mmid_wmma_args & a, bool paired, int ntj, cudaStream_t stream) {
     if (paired) {
-        mmid_wmma_kernel<TYPE, true ><<<dim3((a.M + 63) / 64, ntj), 256, 0, stream>>>(a);
+        mmid_wmma_kernel<TYPE, true ><<<dim3((a.M + 63) / 64, ntj), dim3(32, 8), 0, stream>>>(a);
     } else {
-        mmid_wmma_kernel<TYPE, false><<<dim3((a.M + 127) / 128, ntj), 256, 0, stream>>>(a);
+        mmid_wmma_kernel<TYPE, false><<<dim3((a.M + 127) / 128, ntj), dim3(32, 8), 0, stream>>>(a);
     }
 }
 
