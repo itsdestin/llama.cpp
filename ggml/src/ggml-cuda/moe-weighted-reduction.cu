@@ -1,5 +1,6 @@
 #include "moe-weighted-reduction.cuh"
 
+template <int VEC>
 static __global__ void moe_weighted_reduction_f32(const float * __restrict__ experts,
                                                   const float * __restrict__ expert_scale,
                                                   const float * __restrict__ weights,
@@ -7,21 +8,52 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
                                                   const int64_t n_embd,
                                                   const int     n_expert_used) {
     const int64_t token = blockIdx.x;
-    const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    const int64_t col   = ((int64_t) blockIdx.y * blockDim.x + threadIdx.x) * VEC;
     if (col >= n_embd) {
         return;
     }
 
-    const uint64_t first_row   = (uint64_t) token * n_expert_used;
-    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
-    float          sum         = (experts[first_row * n_embd + col] * first_scale) * weights[first_row];
+    const uint64_t first_row = (uint64_t) token * n_expert_used;
 
+    // Same arithmetic as the scalar kernel: the accumulator starts from the first weighted expert rather than from 0.0f,
+    // so that the result stays bit-identical (a 0.0f start would turn an exact -0.0f sum into +0.0f).
+    float sum[VEC];
+    auto load_weighted = [&](const uint64_t row, float * out) {
+        const float scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+        const float w     = weights[row];
+        if constexpr (VEC == 4) {
+            const float4 x = *reinterpret_cast<const float4 *>(experts + row * n_embd + col);
+            out[0] = (x.x * scale) * w;
+            out[1] = (x.y * scale) * w;
+            out[2] = (x.z * scale) * w;
+            out[3] = (x.w * scale) * w;
+        } else {
+            out[0] = (experts[row * n_embd + col] * scale) * w;
+        }
+    };
+    load_weighted(first_row, sum);
+
+#pragma unroll 8
     for (int expert = 1; expert < n_expert_used; ++expert) {
         const uint64_t row   = first_row + expert;
-        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
-        sum += (experts[row * n_embd + col] * scale) * weights[row];
+        const float    scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+        const float    w     = weights[row];
+        if constexpr (VEC == 4) {
+            const float4 x = *reinterpret_cast<const float4 *>(experts + row * n_embd + col);
+            sum[0] += (x.x * scale) * w;
+            sum[1] += (x.y * scale) * w;
+            sum[2] += (x.z * scale) * w;
+            sum[3] += (x.w * scale) * w;
+        } else {
+            sum[0] += (experts[row * n_embd + col] * scale) * w;
+        }
     }
-    dst[token * n_embd + col] = sum;
+
+    if constexpr (VEC == 4) {
+        *reinterpret_cast<float4 *>(dst + token * n_embd + col) = make_float4(sum[0], sum[1], sum[2], sum[3]);
+    } else {
+        dst[token * n_embd + col] = sum[0];
+    }
 }
 
 static void launch_moe_weighted_reduction(const float * experts,
@@ -33,9 +65,15 @@ static void launch_moe_weighted_reduction(const float * experts,
                                           int           n_expert_used,
                                           cudaStream_t  stream) {
     constexpr int threads = 256;
-    const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
-    moe_weighted_reduction_f32
-        <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+    if (n_embd % 4 == 0 && (uintptr_t) experts % 16 == 0 && (uintptr_t) dst % 16 == 0) {
+        const dim3 blocks(n_tokens, (n_embd / 4 + threads - 1) / threads, 1);
+        moe_weighted_reduction_f32<4>
+            <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+    } else {
+        const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
+        moe_weighted_reduction_f32<1>
+            <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
+    }
 }
 
 void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,

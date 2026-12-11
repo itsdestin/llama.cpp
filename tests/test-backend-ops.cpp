@@ -16693,6 +16693,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(63,   12, 33, true,  true, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 15, 40, false, true));
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
+    // n_embd % 4 == 0 takes the float4 path when the pointers are 16-byte aligned: cover a partial last block and misaligned experts (scalar fallback).
+    test_cases.emplace_back(new test_moe_reduce(1028, 8, 17, false, true));
+    test_cases.emplace_back(new test_moe_reduce(64,   8, 33, true,  true));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
     for (bool keep : { true, false }) {
