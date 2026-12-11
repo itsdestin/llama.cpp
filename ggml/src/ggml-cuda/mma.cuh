@@ -67,6 +67,12 @@ static __device__ __forceinline__ half2 ggml_cuda_movmatrix(const half2 x) {
 }
 
 namespace ggml_cuda_mma {
+    // WHY: lane within the warp. threadIdx.x alone is only the lane when blockDim.x == warp size;
+    // taking it modulo the warp size also supports flat 1D blocks (cheaper to launch on RDNA3.5).
+    static __device__ __forceinline__ int lane_id() {
+        return threadIdx.x % ggml_cuda_get_physical_warp_size();
+    }
+
 
     // Some architectures like Volta or CDNA3 perform multiple matrix multiplications per warp in parallel,
     //     effectively the warp is being split into subgroups of threads that each perform a single mma instruction.
@@ -118,15 +124,15 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (I == 16 && J == 4) {
-                return threadIdx.x % 16;
+                return lane_id() % 16;
             } else if constexpr (I == 16 && J == 8) {
-                return threadIdx.x % 16;
+                return lane_id() % 16;
             } else if constexpr (I == 32 && J == 4) {
-                return threadIdx.x % 32;
+                return lane_id() % 32;
             } else if constexpr (I == 16 && J == 16) {
-                return threadIdx.x % 16;
+                return lane_id() % 16;
             } else if constexpr (I == 32 && J == 32) {
-                return threadIdx.x % 32;
+                return lane_id() % 32;
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -135,15 +141,15 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_j(const int l) {
             if constexpr (I == 16 && J == 4) {
-                return threadIdx.x / 16;
+                return lane_id() / 16;
             } else if constexpr (I == 16 && J == 8) {
-                return 2 * (threadIdx.x / 16) + l;
+                return 2 * (lane_id() / 16) + l;
             } else if constexpr (I == 32 && J == 4) {
-                return 2 * (threadIdx.x / 32) + l;
+                return 2 * (lane_id() / 32) + l;
             } else if constexpr (I == 16 && J == 16) {
-                return 4 * (threadIdx.x / 16) + l;
+                return 4 * (lane_id() / 16) + l;
             } else if constexpr (I == 32 && J == 32) {
-                return 4 * (threadIdx.x / 32) + 8 * (l / 4) + (l % 4);
+                return 4 * (lane_id() / 32) + 8 * (l / 4) + (l % 4);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -161,9 +167,9 @@ namespace ggml_cuda_mma {
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (I == 32 && J == 8) {
 #ifdef GGML_CUDA_MMA_NO_VOLTA_PERM
-                return (((threadIdx.x % 16) / 4) * 8) + ((threadIdx.x / 16) * 4) + (l & 2) + (threadIdx.x % 2);
+                return (((lane_id() % 16) / 4) * 8) + ((lane_id() / 16) * 4) + (l & 2) + (lane_id() % 2);
 #else
-                return (l & 2) + (threadIdx.x & ~2);
+                return (l & 2) + (lane_id() & ~2);
 #endif // GGML_CUDA_MMA_NO_VOLTA_PERM
             } else {
                 NO_DEVICE_CODE;
@@ -173,7 +179,7 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_j(const int l) {
             if constexpr (I == 32 && J == 8) {
-                return (threadIdx.x & 2) + (l & (4 + 1));
+                return (lane_id() & 2) + (l & (4 + 1));
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -192,7 +198,7 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (supported()) {
-                return threadIdx.x % 16;
+                return lane_id() % 16;
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -204,20 +210,20 @@ namespace ggml_cuda_mma {
 #if defined(AMD_WMMA_256B_AVAILABLE)
                 if constexpr (std::is_same_v<T, float> || std::is_same_v<T, int>) {
                     // matrix C
-                    return 2 * l + (threadIdx.x / 16);
+                    return 2 * l + (lane_id() / 16);
                 } else {
                     // matrix A&B
                     return l;
                 }
 #else
                 // matrix C is the transposed matrix A&B on WMMA128
-                return ne * (threadIdx.x / 16) + l;
+                return ne * (lane_id() / 16) + l;
 #endif // defined(AMD_WMMA_256B_AVAILABLE)
             } else if constexpr (I == 16 && J == 8) {
                 // mmq input for WMMA128
-                return ne * (threadIdx.x / 16) + l;
+                return ne * (lane_id() / 16) + l;
             } else if constexpr (I == 16 && J == 4) {
-                return ne * (threadIdx.x / 16) + l;
+                return ne * (lane_id() / 16) + l;
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -238,13 +244,13 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (I == 8 && J == 4) {
-                return threadIdx.x / 4;
+                return lane_id() / 4;
             } else if constexpr (I == 8 && J == 8) {
-                return threadIdx.x / 4;
+                return lane_id() / 4;
             } else if constexpr (I == 16 && J == 8) {
-                return ((l / 2) * 8) + (threadIdx.x / 4);
+                return ((l / 2) * 8) + (lane_id() / 4);
             } else if constexpr (I == 16 && J == 16) {
-                return (((l / 2) % 2) * 8) + (threadIdx.x / 4);
+                return (((l / 2) % 2) * 8) + (lane_id() / 4);
             } else if constexpr (I == 32 && J == 8) {
                 return tile<16, 8, T>::get_i(l); // Memory layout simply repeated with same pattern in i direction.
             } else {
@@ -255,13 +261,13 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_j(const int l) {
             if constexpr (I == 8 && J == 4) {
-                return threadIdx.x % 4;
+                return lane_id() % 4;
             } else if constexpr (I == 8 && J == 8) {
-                return (l * 4) + (threadIdx.x % 4);
+                return (l * 4) + (lane_id() % 4);
             } else if constexpr (I == 16 && J == 8) {
-                return ((threadIdx.x % 4) * 2) + (l % 2);
+                return ((lane_id() % 4) * 2) + (l % 2);
             } else if constexpr (I == 16 && J == 16) {
-                return ((l / 4) * 8) + ((threadIdx.x % 4) * 2) + (l % 2);
+                return ((l / 4) * 8) + ((lane_id() % 4) * 2) + (l % 2);
             } else if constexpr (I == 32 && J == 8) {
                 return tile<16, 8, T>::get_j(l); // Memory layout simply repeated with same pattern in i direction.
             } else {
@@ -290,9 +296,9 @@ namespace ggml_cuda_mma {
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (I == 32 && J == 4) {
 #ifdef GGML_CUDA_MMA_NO_VOLTA_PERM
-                return (((threadIdx.x % 16) / 4) * 8) + ((threadIdx.x / 16) * 4) + (threadIdx.x % 4);
+                return (((lane_id() % 16) / 4) * 8) + ((lane_id() / 16) * 4) + (lane_id() % 4);
 #else
-                return threadIdx.x;
+                return lane_id();
 #endif // GGML_CUDA_MMA_NO_VOLTA_PERM
             } else {
                 NO_DEVICE_CODE;
@@ -321,11 +327,11 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (I == 16 && J == 8) {
-                return threadIdx.x % 16;
+                return lane_id() % 16;
             } else if constexpr (I == 16 && J == 16) {
-                return threadIdx.x % 16;
+                return lane_id() % 16;
             } else if constexpr (I == 32 && J == 8) {
-                return (threadIdx.x % 16) * 2 + l / (ne/2);
+                return (lane_id() % 16) * 2 + l / (ne/2);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -334,15 +340,15 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_j(const int l) {
             if constexpr (I == 16 && J == 8) {
-                return (threadIdx.x / 16) * ne + l;
+                return (lane_id() / 16) * ne + l;
             } else if constexpr (I == 16 && J == 16) {
 #ifdef RDNA3
-                return l*2 + (threadIdx.x / 16);
+                return l*2 + (lane_id() / 16);
 #else
-                return (threadIdx.x / 16) * ne + l;
+                return (lane_id() / 16) * ne + l;
 #endif // RDNA3
             } else if constexpr (I == 32 && J == 8) {
-                return (threadIdx.x / 16) * (ne/2) + l % (ne/2);
+                return (lane_id() / 16) * (ne/2) + l % (ne/2);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -361,11 +367,11 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (I == 16 && J == 8) {
-                return threadIdx.x % 16;
+                return lane_id() % 16;
             } else if constexpr (I == 16 && J == 16) {
-                return threadIdx.x % 16;
+                return lane_id() % 16;
             } else if constexpr (I == 32 && J == 8) {
-                return (threadIdx.x % 16) * 2 + l / (ne/2);
+                return (lane_id() % 16) * 2 + l / (ne/2);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -374,11 +380,11 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_j(const int l) {
             if constexpr (I == 16 && J == 8) {
-                return (threadIdx.x / 16) * ne + l;
+                return (lane_id() / 16) * ne + l;
             } else if constexpr (I == 16 && J == 16) {
-                return (threadIdx.x / 16) * ne + l;
+                return (lane_id() / 16) * ne + l;
             } else if constexpr (I == 32 && J == 8) {
-                return (threadIdx.x / 16) * (ne/2) + l % (ne/2);
+                return (lane_id() / 16) * (ne/2) + l % (ne/2);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -399,13 +405,13 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (I == 8 && J == 8) {
-                return threadIdx.x / 4;
+                return lane_id() / 4;
             } else if constexpr (I == 16 && J == 4) {
-                return (l * 8) + (threadIdx.x / 4);
+                return (l * 8) + (lane_id() / 4);
             } else if constexpr (I == 16 && J == 8) {
-                return ((l % 2) * 8) + (threadIdx.x / 4);
+                return ((l % 2) * 8) + (lane_id() / 4);
             } else if constexpr (I == 32 && J == 8) {
-                return ((l / 4) * 16) + ((l % 2) * 8) + (threadIdx.x / 4);
+                return ((l / 4) * 16) + ((l % 2) * 8) + (lane_id() / 4);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -414,13 +420,13 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_j(const int l) {
             if constexpr (I == 8 && J == 8) {
-                return (l * 4) + (threadIdx.x % 4);
+                return (l * 4) + (lane_id() % 4);
             } else if constexpr (I == 16 && J == 4) {
-                return threadIdx.x % 4;
+                return lane_id() % 4;
             } else if constexpr (I == 16 && J == 8) {
-                return ((l / 2) * 4) + (threadIdx.x % 4);
+                return ((l / 2) * 4) + (lane_id() % 4);
             } else if constexpr (I == 32 && J == 8) {
-                return ((l & 2) * 2) + (threadIdx.x % 4);
+                return ((l & 2) * 2) + (lane_id() % 4);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -478,11 +484,11 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (I == 8 && J == 8) {
-                return threadIdx.x / 4;
+                return lane_id() / 4;
             } else if constexpr (I == 16 && J == 4) {
-                return (l * 8) + (threadIdx.x / 4);
+                return (l * 8) + (lane_id() / 4);
             } else if constexpr (I == 16 && J == 8) {
-                return ((l % 2) * 8) + (threadIdx.x / 4);
+                return ((l % 2) * 8) + (lane_id() / 4);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -491,11 +497,11 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_j(const int l) {
             if constexpr (I == 8 && J == 8) {
-                return (l * 4) + (threadIdx.x % 4);
+                return (l * 4) + (lane_id() % 4);
             } else if constexpr (I == 16 && J == 4) {
-                return threadIdx.x % 4;
+                return lane_id() % 4;
             } else if constexpr (I == 16 && J == 8) {
-                return ((l / 2) * 4) + (threadIdx.x % 4);
+                return ((l / 2) * 4) + (lane_id() % 4);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -547,9 +553,9 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (I == 16) {
-                return threadIdx.x % 16;
+                return lane_id() % 16;
             } else if constexpr (I == 32) {
-                return (threadIdx.x % 16) * 2 + l / (ne/2);
+                return (lane_id() % 16) * 2 + l / (ne/2);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -601,7 +607,7 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_i(const int /*l*/) {
             if constexpr (I == 8 && J == 4) {
-                return ((threadIdx.x / 16) * 4) + (threadIdx.x % 4);
+                return ((lane_id() / 16) * 4) + (lane_id() % 4);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -657,7 +663,7 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_i(const int l) {
             if constexpr (I == 8 && J == 4) {
-                return ((l / 2) * 4) + (threadIdx.x % 4);
+                return ((l / 2) * 4) + (lane_id() % 4);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -666,7 +672,7 @@ namespace ggml_cuda_mma {
 
         static __device__ __forceinline__ int get_j(const int l) {
             if constexpr (I == 8 && J == 4) {
-                return ((threadIdx.x / 16) * 2) + (l % 2);
+                return ((lane_id() / 16) * 2) + (l % 2);
             } else {
                 NO_DEVICE_CODE;
                 return -1;
@@ -733,7 +739,7 @@ namespace ggml_cuda_mma {
 #pragma unroll
         for (int l = 0; l < tile_float.ne; ++l) {
             float tmp[2];
-            int i = threadIdx.x / 16;
+            int i = lane_id() / 16;
             tmp[i] = tile_float.x[l];
             i ^= 1;
             tmp[i] = ggml_cuda_shfl_xor(tile_float.x[l], 16, WARP_SIZE);
@@ -767,8 +773,8 @@ namespace ggml_cuda_mma {
 
             // On Volta FP16 and FP32 tiles have a different memory layout,
             //     for the conversion threads with an offset of 2 need to exchange half their values:
-            ret.x[l0/2 + (((threadIdx.x % 4) / 2) ^ 1)] = ggml_cuda_shfl_xor(
-                ret.x[l0/2 + (((threadIdx.x % 4) / 2) ^ 1)], 2, WARP_SIZE);
+            ret.x[l0/2 + (((lane_id() % 4) / 2) ^ 1)] = ggml_cuda_shfl_xor(
+                ret.x[l0/2 + (((lane_id() % 4) / 2) ^ 1)], 2, WARP_SIZE);
         }
         return ret;
     }
@@ -810,7 +816,7 @@ namespace ggml_cuda_mma {
             tile<8, 8, T> & t, const T * __restrict__ xs0, const int stride) {
 #ifdef TURING_MMA_AVAILABLE
         int * xi = (int *) t.x;
-        const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride + ((threadIdx.x / t.I) * (t.J / 2)) % t.J;
+        const int * xs = (const int *) xs0 + (lane_id() % t.I) * stride + ((lane_id() / t.I) * (t.J / 2)) % t.J;
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];"
             : "=r"(xi[0]), "=r"(xi[1])
             : "l"(xs));
@@ -825,7 +831,7 @@ namespace ggml_cuda_mma {
             tile<16, 4, T, dl> & t, const T * __restrict__ xs0, const int stride) {
 #ifdef TURING_MMA_AVAILABLE
         int * xi = (int *) t.x;
-        const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride;
+        const int * xs = (const int *) xs0 + (lane_id() % t.I) * stride;
         asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];"
             : "=r"(xi[0]), "=r"(xi[1])
             : "l"(xs));
@@ -854,7 +860,7 @@ namespace ggml_cuda_mma {
             tile<16, 8, T, dl> & t, const T * __restrict__ xs0, const int stride) {
 #if defined(TURING_MMA_AVAILABLE)
         int * xi = (int * ) t.x;
-        const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride + (threadIdx.x / t.I) * (t.J / 2);
+        const int * xs = (const int *) xs0 + (lane_id() % t.I) * stride + (lane_id() / t.I) * (t.J / 2);
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
             : "=r"(xi[0]), "=r"(xi[1]), "=r"(xi[2]), "=r"(xi[3])
             : "l"(xs));
@@ -916,7 +922,7 @@ namespace ggml_cuda_mma {
         static_assert(I == 16, "bad tile width");
         static_assert(dl == DATA_LAYOUT_I_MAJOR, "bad data layout");
         int * xi = (int *) t.x;
-        const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride + (threadIdx.x / t.I) * (t.J / 2);
+        const int * xs = (const int *) xs0 + (lane_id() % t.I) * stride + (lane_id() / t.I) * (t.J / 2);
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.b16 {%0, %1, %2, %3}, [%4];"
             : "=r"(xi[0]), "=r"(xi[2]), "=r"(xi[1]), "=r"(xi[3])
             : "l"(xs));
@@ -951,8 +957,8 @@ namespace ggml_cuda_mma {
 #if defined(TURING_MMA_AVAILABLE)
         static_assert(I == 8 || I == 16, "bad tile width");
         static_assert(J ==  8, "bad tile height");
-        const int i = threadIdx.x % t.I;
-        const int j = ((threadIdx.x / t.I) * (t.J / 2)) % t.J;
+        const int i = lane_id() % t.I;
+        const int j = ((lane_id() / t.I) * (t.J / 2)) % t.J;
         int offset_ij = offset + i * stride + j;
         offset_ij = swizzle<stride, T>(offset_ij, i);
         int * xi = (int *) t.x;
@@ -1019,8 +1025,8 @@ namespace ggml_cuda_mma {
 #if defined(TURING_MMA_AVAILABLE)
         static_assert(I == 8 || I == 16, "bad tile width");
         static_assert(dl == DATA_LAYOUT_I_MAJOR, "bad data layout");
-        const int i = threadIdx.x % 16;
-        const int j = I == 16 ? (threadIdx.x / 16) * (t.J / 2) : 0;
+        const int i = lane_id() % 16;
+        const int j = I == 16 ? (lane_id() / 16) * (t.J / 2) : 0;
         int offset_ij = offset + i * stride + j;
         offset_ij = swizzle<stride, T>(offset_ij, i);
         int * xi = (int *) t.x;
