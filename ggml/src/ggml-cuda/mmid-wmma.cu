@@ -2,7 +2,9 @@
 //
 // All matrix-core work goes through ggml_cuda_mma (mma.cuh): A/B are tile<16, 8, half2, get_input_data_layout()> and C is
 // tile<16, 16, float, DATA_LAYOUT_J_MAJOR>, so one source compiles for RDNA3/3.5 (WMMA256: every lane holds all 16 K values of its row)
-// and RDNA4 (WMMA128: lane half h holds K 8h..8h+7). Blocks are dim3(32, 8): threadIdx.x is the lane, as mma.cuh's get_i/get_j expect.
+// and RDNA4 (WMMA128: lane half h holds K 8h..8h+7). Blocks stay flat (256 threads):
+// mma.cuh derives the lane as threadIdx.x % warp_size. WHY flat: on gfx1151 the same kernel launched as dim3(32, 8)
+// measured ~15-20% slower on the dense Q8_0 256x128 path with otherwise identical ISA.
 //
 // Two clean, unified kernels sharing the verified weight decoders in mmid-wmma-decode.cuh:
 //  1) Dense 2D-blocked WMMA (dense_wmma_kernel):
@@ -169,8 +171,8 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
         return;
     }
 
-    const int lane     = threadIdx.x;
-    const int wave     = threadIdx.y;
+    const int lane     = threadIdx.x % 32;
+    const int wave     = threadIdx.x / 32;
     const int tid      = wave * 32 + lane;
     const int wave_row = wave / WN; // 0..3
     const int wave_tok = wave % WN; // 0..1
@@ -373,8 +375,8 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
         return;
     }
 
-    const int lane     = threadIdx.x;
-    const int wave     = threadIdx.y;
+    const int lane     = threadIdx.x % 32;
+    const int wave     = threadIdx.x / 32;
     const int tid      = wave * 32 + lane;
     const int wave_row = wave / WN; // 0..3
     const int wave_tok = wave % WN; // 0..1
@@ -563,16 +565,16 @@ static void launch_dense_impl(const dense_wmma_args & a, cudaStream_t stream) {
         // keep narrow M (e.g. hc_down M=320, M=512) on 128x128 for 2x more threadblocks.
         if (a.M >= 1024) {
             constexpr int BM = 256;
-            dense_q8_0_256x128_wmma_kernel<DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), dim3(32, 8), 0, stream>>>(a);
+            dense_q8_0_256x128_wmma_kernel<DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
             return;
         }
     }
     if constexpr (PAIRED) {
         constexpr int BM = 64;
-        dense_wmma_kernel<TYPE, BM, true, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), dim3(32, 8), 0, stream>>>(a);
+        dense_wmma_kernel<TYPE, BM, true, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
     } else {
         constexpr int BM = 128;
-        dense_wmma_kernel<TYPE, BM, false, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), dim3(32, 8), 0, stream>>>(a);
+        dense_wmma_kernel<TYPE, BM, false, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
     }
 }
 
@@ -650,8 +652,8 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
     __shared__ uint4 s_lds[ACT_UINT4 > EPI_UINT4 ? ACT_UINT4 : EPI_UINT4];
     uint4 * s_act = s_lds;
 
-    const int lane    = threadIdx.x;
-    const int wave    = threadIdx.y;
+    const int lane    = threadIdx.x % 32;
+    const int wave    = threadIdx.x / 32;
     const int tid     = wave * 32 + lane;
     const int m16     = wmma_ab::get_i(0); // the A row (weight row) this lane decodes
     // WHY NW/part: RDNA3 lanes need all 16 K values of each fragment (NW = 4), RDNA4 lanes only the 8 starting at K 8*part (NW = 2).
@@ -818,9 +820,9 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
 template <int TYPE>
 static void launch_mmid(const mmid_wmma_args & a, bool paired, int ntj, cudaStream_t stream) {
     if (paired) {
-        mmid_wmma_kernel<TYPE, true ><<<dim3((a.M + 63) / 64, ntj), dim3(32, 8), 0, stream>>>(a);
+        mmid_wmma_kernel<TYPE, true ><<<dim3((a.M + 63) / 64, ntj), 256, 0, stream>>>(a);
     } else {
-        mmid_wmma_kernel<TYPE, false><<<dim3((a.M + 127) / 128, ntj), dim3(32, 8), 0, stream>>>(a);
+        mmid_wmma_kernel<TYPE, false><<<dim3((a.M + 127) / 128, ntj), 256, 0, stream>>>(a);
     }
 }
 
