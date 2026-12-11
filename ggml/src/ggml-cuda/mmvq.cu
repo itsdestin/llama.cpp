@@ -96,6 +96,7 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_GCN,
     MMVQ_PARAMETERS_RDNA1,
     MMVQ_PARAMETERS_RDNA2,
+    MMVQ_PARAMETERS_RDNA3_5,
     MMVQ_PARAMETERS_RDNA3_0,
     MMVQ_PARAMETERS_RDNA4,
     MMVQ_PARAMETERS_GB10,
@@ -109,7 +110,9 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
     return MMVQ_PARAMETERS_RDNA3_0;
 #elif defined(RDNA1)
     return MMVQ_PARAMETERS_RDNA1;
-#elif defined(RDNA2) || defined(RDNA3_5) || defined(RDNA4_M)
+#elif defined(RDNA3_5)
+    return MMVQ_PARAMETERS_RDNA3_5;
+#elif defined(RDNA2) || defined(RDNA4_M)
     return MMVQ_PARAMETERS_RDNA2;
 #elif defined(GCN) || defined(CDNA)
     return MMVQ_PARAMETERS_GCN;
@@ -136,7 +139,10 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
     if (GGML_CUDA_CC_IS_RDNA1(cc)) {
         return MMVQ_PARAMETERS_RDNA1;
     }
-    if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+        return MMVQ_PARAMETERS_RDNA3_5;
+    }
+    if (GGML_CUDA_CC_IS_RDNA2(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
         return MMVQ_PARAMETERS_RDNA2;
     }
     if (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc)) {
@@ -582,6 +588,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         }
         return 1;
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+        // Few-row long-K matvecs (e.g. hyper-connection down-inject) use 4 warps to split K and hide load latency.
+        return ncols_dst == 1 && halve_iters ? 4 : 1;
+    }
     if (table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
@@ -668,6 +678,10 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+        // Short-K matvecs pack 4 rows per wave to keep more loads in flight and launch 4x fewer waves.
+        return ncols_dst == 1 && small_k ? 4 : 1;
+    }
     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:
@@ -744,13 +758,15 @@ static __global__ void mul_mat_vec_q(
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
-    constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
+    // On RDNA3.5, short-K NVFP4 rows finish in one wave iteration with one lane per block (vdr = 8) instead of two partial trips.
+    constexpr bool wide_lanes = type == GGML_TYPE_NVFP4 && small_k && table_id == MMVQ_PARAMETERS_RDNA3_5;
+    constexpr int vdr = wide_lanes ? 2*get_vdr_mmvq(type) : get_vdr_mmvq(type);
     constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
     constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = wide_lanes ? vec_dot_nvfp4_q8_1_vdr<2*VDR_NVFP4_Q8_1_MMVQ> : get_vec_dot_q_cuda(type);
 
     const     int tid = warp_size*threadIdx.y + threadIdx.x;
     const     int row0 = rows_per_cuda_block*blockIdx.x;
@@ -1272,6 +1288,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
 
     const auto should_use_small_k = [&](int c_ncols_dst) {
+        if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+            // Rows that fit in up to 2 wave iterations pack 4 rows/wave; nrows_x % 4 == 0 avoids tail guards on loads.
+            return c_ncols_dst == 1 && blocks_per_row_x <= 2*blocks_per_iter_1warp && nrows_x % 4 == 0;
+        }
         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
@@ -1310,6 +1330,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
     const auto should_halve_iters = [&] {
+        if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+            // Few rows with long K (no expert gather) lack waves to hide K-loop load latency.
+            return !has_ids && blocks_per_row_x >= 8*blocks_per_iter_1warp &&
+                   int64_t(nrows_x)*nchannels_dst*nsamples_dst <= 512;
+        }
         if (table_id != MMVQ_PARAMETERS_GB10) {
             return false;
         }
@@ -1351,7 +1376,12 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 // Types the table does not promote would compile a second, identical kernel.
                 constexpr bool c_promoted =
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
-                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
+                    calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false)
+#ifdef GGML_USE_HIP
+                    || calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_RDNA3_5, false, true) !=
+                       calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_RDNA3_5, false, false)
+#endif // GGML_USE_HIP
+                    ;
 
                 constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
 

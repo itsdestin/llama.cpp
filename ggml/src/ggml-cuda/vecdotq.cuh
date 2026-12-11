@@ -331,7 +331,9 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
 #define VDR_NVFP4_Q8_1_MMVQ 4
 #define VDR_NVFP4_Q8_1_MMQ  8
 
-static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
+// vdr = 4 uses two lanes per 64-weight block, vdr = 8 uses one lane per block (short-K NVFP4 MMVQ on RDNA3.5)
+template <int vdr>
+static __device__ __forceinline__ float vec_dot_nvfp4_q8_1_vdr(
                                         const void * __restrict__ vbq,
                                         const block_q8_1 * __restrict__ bq8_1,
                                         const int32_t & kbx,
@@ -340,7 +342,7 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
     const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
+    for (int i = 0; i < vdr/2; i++) {
         const int32_t iqs0 = iqs + 2*i;
         const int32_t iqs1 = iqs0 + 1;
         const int32_t is = iqs0 >> 1;
@@ -359,6 +361,11 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
     }
 
     return sum;
+}
+
+static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int32_t & kbx, const int32_t & iqs) {
+    return vec_dot_nvfp4_q8_1_vdr<VDR_NVFP4_Q8_1_MMVQ>(vbq, bq8_1, kbx, iqs);
 }
 #define VDR_Q2_K_Q8_1_MMVQ 2
 #define VDR_Q2_K_Q8_1_MMQ  4
