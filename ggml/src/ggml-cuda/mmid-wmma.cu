@@ -236,8 +236,10 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
         }
         __builtin_amdgcn_sched_barrier(0);
 
-        // Load all 4 A fragments once per k16 half (4 * 2 = 8 ds_load_b128) instead of reloading
-        // them 4x inside the j-loop (32 ds_load_b128), cutting LDS reads by 3.2x!
+    // Load all 4 A fragments once per k16 half (24 KB LDS -> 2 WG/SIMD = 4/WGP).
+    // For narrow-M shapes (M <= 512, e.g. hc_down M=320), BM=256 only spawns 2*16 = 32 blocks
+    // across 20 WGPs (only 1.6 blocks/WGP, starving wave latency hiding!), whereas BM=128 spawns
+    // 3*16 = 48 blocks (2.4/WGP). So route M > 512 to 256x128 and M <= 512 to 128x128.
 #pragma unroll
         for (int kh = 0; kh < 2; ++kh) {
             mmid_v16h af[W_MT];
@@ -558,7 +560,9 @@ template <int TYPE, bool PAIRED, bool DIRECT_F32>
 static void launch_dense_impl(const dense_wmma_args & a, cudaStream_t stream) {
     const int n_tok_tiles = (int) ((a.N + DENSE_BN - 1) / DENSE_BN);
     if constexpr (!PAIRED && TYPE == MMID_Q8_0) {
-        if (a.M >= 256) {
+        // Use 256x128 when M >= 1024 (enough row tiles to saturate all 20 WGPs / 40 CUs);
+        // keep narrow M (e.g. hc_down M=320, M=512) on 128x128 for 2x more threadblocks.
+        if (a.M >= 1024) {
             constexpr int BM = 256;
             dense_q8_0_256x128_wmma_kernel<DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
             return;
@@ -945,15 +949,13 @@ bool ggml_cuda_mul_mat_wmma(
 
     cudaStream_t stream = ctx.stream();
     const bool paired = gate != nullptr;
-    const int bm_out  = paired ? 64 : ((type == MMID_Q8_0 && ne01 >= 256) ? 256 : 128);
+    const int bm_out  = paired ? 64 : ((type == MMID_Q8_0 && ne01 >= 1024) ? 256 : 128);
     const int n_row_tiles = (int) ((ne01 + bm_out - 1) / bm_out);
 
-    // WHY direct_f32: converting src1 [N, K] from F32 to F16 in a separate kernel writes 2*N*K bytes and
-    // reads 4*N*K bytes globally. When there are <= 2 row tiles (e.g. hc_down M=320 -> 2 tiles of 256,
-    // K=8192), or when paired with <= 8 tiles (shared-expert gate+up M=512, K=2048), reading F32 directly
-    // inside the GEMM and converting in registers skips the separate conversion pass (~40 ms/pass).
-    // For larger M (many row tiles), pre-converting to F16 once halves global activation traffic.
-    const bool direct_f32 = (n_row_tiles <= 2 || (paired && n_row_tiles <= 8)) && (((uintptr_t) src1->data) & 15) == 0;
+    // WHY direct_f32: for hc_down (M=320, K=8192 -> 3 tiles of 128), reading F32 directly inside
+    // the GEMM skips a 33 MB F32->F16 global conversion pass (~40 ms/pass). For larger M or paired
+    // gate+up, pre-converting to F16 once avoids re-reading 2x bytes across many row tiles.
+    const bool direct_f32 = (!paired && n_row_tiles <= 3) && (((uintptr_t) src1->data) & 15) == 0;
 
     ggml_cuda_pool_alloc<half> y16(ctx.pool());
     const void * y_ptr = src1->data;
