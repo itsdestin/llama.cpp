@@ -438,6 +438,23 @@ static ggml_cuda_device_info ggml_cuda_init() {
                       id, prop.name, prop.gcnArchName, info.devices[id].cc & 0xffff,
                       device_vmm ? "yes" : "no", prop.warpSize,
                       device_vram_mib);
+
+        // Opt-in blocking host sync to avoid CPU spin-wait on shared-power APUs (default off).
+        if (info.devices[id].virtual_index == 0) {
+            static const bool blocking_sync = [] {
+                const char * env = getenv("GGML_HIP_BLOCKING_SYNC");
+                return env != nullptr && atoi(env) == 1;
+            }();
+            if (blocking_sync) {
+                const hipError_t err_dev   = hipSetDevice(physical_id);
+                const hipError_t err_flags = err_dev == hipSuccess ? hipSetDeviceFlags(hipDeviceScheduleBlockingSync) : err_dev;
+                if (err_flags == hipSuccess) {
+                    GGML_LOG_INFO("  Device %d: GGML_HIP_BLOCKING_SYNC=1, host waits block instead of spinning\n", id);
+                } else {
+                    GGML_LOG_WARN("  Device %d: GGML_HIP_BLOCKING_SYNC=1 ignored: %s\n", id, hipGetErrorString(err_flags));
+                }
+            }
+        }
 #elif defined(GGML_USE_MUSA)
         info.devices[id].smpbo = prop.sharedMemPerBlockOptin;
         info.devices[id].cc = GGML_CUDA_CC_OFFSET_MTHREADS + prop.major * 0x100;
