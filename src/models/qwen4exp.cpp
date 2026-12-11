@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -678,7 +679,39 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    // Optional MTP draft-head row trim: score the leading head_rows + trailing non-normal tokens and pad
+    // the middle with a low logit, cutting draft-head bandwidth when the vocab is frequency-ordered.
+    // The target still verifies the full vocab, so outputs remain exact; off by default unless configured.
+    static const int64_t head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 0;
+    const int64_t n_out_rows = model.output->ne[1];
+    int64_t tail_start = n_out_rows;
+    if (head_rows > 0 && head_rows < n_out_rows) {
+        const auto & vocab = model.vocab;
+        while (tail_start > head_rows && tail_start - 1 < (int64_t) vocab.n_tokens() && !vocab.is_normal((llama_token) (tail_start - 1))) {
+            tail_start--;
+        }
+        for (int64_t i = head_rows; i < tail_start; ++i) {
+            if (i < (int64_t) vocab.n_tokens() && !vocab.is_normal((llama_token) i)) {
+                tail_start = -1;
+                break;
+            }
+        }
+    }
+    if (head_rows > 0 && head_rows < n_out_rows && tail_start >= head_rows) {
+        ggml_tensor * out_head = ggml_view_2d(ctx0, model.output, model.output->ne[0], head_rows, model.output->nb[1], 0);
+        ggml_tensor * head = build_lora_mm(out_head, cur);
+        const float pad_shift = 256.0f;
+        head = ggml_scale_bias(ctx0, head, 1.0f, pad_shift);
+        head = ggml_pad(ctx0, head, (int) (tail_start - head_rows), 0, 0, 0);
+        head = ggml_scale_bias(ctx0, head, 1.0f, -pad_shift);
+        if (tail_start < n_out_rows) {
+            ggml_tensor * out_tail = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_out_rows - tail_start, model.output->nb[1], tail_start*model.output->nb[1]);
+            head = ggml_concat(ctx0, head, build_lora_mm(out_tail, cur), 0);
+        }
+        cur = head;
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
