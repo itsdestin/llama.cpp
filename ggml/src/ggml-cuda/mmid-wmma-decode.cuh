@@ -117,9 +117,14 @@ template <bool Q5> struct mmid_wq_k45 {
     struct raw { mmid_uint4 hdr; mmid_uint4 qh[2]; mmid_uint4 qs[2]; };
     MMID_DEV_FN void load(const char * row, int s, const raw & prev, raw & r) {
         const char * sb = row + (size_t) (s >> 2) * block_bytes;
-        r.hdr = (s & 3) == 0 ? *(const mmid_uint4 *) sb : prev.hdr;
-        if (Q5) { r.qh[0] = (s & 3) == 0 ? ((const mmid_uint4 *) (sb + 16))[0] : prev.qh[0];
-                  r.qh[1] = (s & 3) == 0 ? ((const mmid_uint4 *) (sb + 16))[1] : prev.qh[1]; }
+        // WHY a branch, not `cond ? *global : prev.hdr`: the compiler folds that select of two loads into one load from a selected address,
+        // which forces `raw` into scratch memory whenever prev and r are the same object (the dense kernel), costing scratch traffic per stage.
+        r.hdr = prev.hdr;
+        if (Q5) { r.qh[0] = prev.qh[0]; r.qh[1] = prev.qh[1]; }
+        if ((s & 3) == 0) {
+            r.hdr = *(const mmid_uint4 *) sb;
+            if (Q5) { r.qh[0] = ((const mmid_uint4 *) (sb + 16))[0]; r.qh[1] = ((const mmid_uint4 *) (sb + 16))[1]; }
+        }
         const mmid_uint4 * qs = (const mmid_uint4 *) (sb + (Q5 ? 48 : 16) + 32 * (s & 3));
         r.qs[0] = qs[0]; r.qs[1] = qs[1];
     }
