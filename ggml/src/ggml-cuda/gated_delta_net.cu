@@ -750,8 +750,11 @@ static void ggml_cuda_op_gated_delta_net_impl(
         rep.dt       = pro->dt;
         rep.a        = pro->a;
         // the separate pass pays off from a few dozen tokens on
-        ggml_cuda_pool_alloc<float4> pack(ctx.pool(), n_tokens >= 32 ? n_tokens * n_seqs * H : 0);
+        // WHY allocate only inside the branch: a 0-byte request returns a null address, and the CUDA VMM pool (the default on
+        // NVIDIA) asserts on that, so every batch under 32 tokens crashed there. HIP builds use the legacy pool and never saw it.
+        ggml_cuda_pool_alloc<float4> pack(ctx.pool());
         if (n_tokens >= 32) {
+            pack.alloc(n_tokens * n_seqs * H);
             gdn_prologue_pack<<<dim3(n_tokens, n_seqs), dim3(32, 4), 0, stream>>>(
                 q_d, k_d, g_d, b_d, pro->dt, pro->a, pack.get(), H, n_tokens, sq1, sq2, sq3, sb1, sb2, sb3,
                 init_fastdiv_values(neqk1), init_fastdiv_values(rq3), pro->eps);
