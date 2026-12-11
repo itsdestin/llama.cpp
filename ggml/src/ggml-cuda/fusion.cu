@@ -6,6 +6,7 @@
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
 #include "mmq.cuh"
+#include "mmid-wmma.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
@@ -3056,6 +3057,28 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fused_node_count  = 3;
                 break;
             }
+
+            if (ggml_get_op_params_i32(up, 1) == GGML_HINT_NONE &&
+                ggml_get_op_params_i32(gate, 1) == GGML_HINT_NONE &&
+                ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
+                ggml_cuda_should_fuse_mul_mat_wmma(up, gate, glu, cuda_ctx->device)) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate       = gate->src[0];
+                fusion_data.x_scale    = ggml_get_src_scale(up, 0);
+                fusion_data.gate_scale = ggml_get_src_scale(gate, 0);
+                fusion_data.glu_op     = ggml_get_glu_op(glu);
+                fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
+                fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
+
+                const bool ran = ids
+                    ? ggml_cuda_mul_mat_id_wmma(*cuda_ctx, src0, src1, ids, glu, &fusion_data)
+                    : ggml_cuda_mul_mat_wmma(*cuda_ctx, src0, src1, glu, &fusion_data);
+                if (ran) {
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+            }
         }
     }
 
@@ -3342,7 +3365,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             ggml_tensor * gate = glu->src[0];
             ggml_tensor * up   = glu->src[1];
             const bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-            if (ok && ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device)) {
+            if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) ||
+                       (ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
+                        ggml_cuda_wmma_glu_fusion_matches(up, gate, glu, cuda_ctx->device)))) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;

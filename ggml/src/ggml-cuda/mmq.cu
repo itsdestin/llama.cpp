@@ -2,6 +2,7 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "mmid-wmma.cuh"
 
 #include <cstdint>
 
@@ -177,6 +178,12 @@ void ggml_cuda_mul_mat_q(
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
     // Fused scale (no gate): dst is the MUL_MAT whose attached weight scale is applied.
     const ggml_tensor * gate = fusion ? fusion->gate : nullptr;
+    if (ids && ggml_cuda_mul_mat_id_wmma(ctx, src0, src1, ids, dst, fusion)) {
+        return;
+    }
+    if (!ids && ggml_cuda_mul_mat_wmma(ctx, src0, src1, dst, fusion)) {
+        return;
+    }
     ggml_cuda_mm_fusion_args_device fusion_device = {};
     if (fusion) {
         GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias);
