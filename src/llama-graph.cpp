@@ -1491,6 +1491,10 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, ubatch, extent);
     }
 
+    if (self_rel_cell_pos && self_rel_cell_pos->buffer) {
+        attn_ctx->get_base()->set_input_rel_cell_pos(self_rel_cell_pos, ubatch);
+    }
+
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
         attn_ctx->get_swa()->set_input_k_idxs(inp_attn->self_k_idxs_swa, ubatch);
@@ -1503,6 +1507,10 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
 
     if (self_rel_pos_swa->buffer) {
         attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, ubatch, extent_swa);
+    }
+
+    if (self_rel_cell_pos_swa && self_rel_cell_pos_swa->buffer) {
+        attn_ctx->get_swa()->set_input_rel_cell_pos(self_rel_cell_pos_swa, ubatch);
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -3211,7 +3219,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * bias_pos) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3260,6 +3269,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
         ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+        if (bias_pos) {
+            ggml_flash_attn_ext_set_bias_pos(cur, bias_pos);
+        }
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
@@ -3794,7 +3806,8 @@ static ggml_tensor * build_attn_iswa_impl(
             float     kq_scale,
             int       il,
         ggml_tensor * bias = nullptr,
-        ggml_tensor * bias_idxs = nullptr) {
+        ggml_tensor * bias_idxs = nullptr,
+        ggml_tensor * bias_pos = nullptr) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -3861,7 +3874,7 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), bias_pos);
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4534,6 +4547,18 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
 
+    // WHY: positions let the flash attention kernel work out each bin itself instead of loading it from the table above
+    //      (the table stays for backends that read it). Only for a single stream, which the kernel assumes.
+    if (attn_ctx->get_base()->get_n_stream() == 1 && attn_ctx->get_swa()->get_n_stream() == 1) {
+        inp->self_rel_cell_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv() + ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_cell_pos);
+        ggml_set_name(inp->self_rel_cell_pos, "attn_inp_rel_cell_pos");
+
+        inp->self_rel_cell_pos_swa = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv() + ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_cell_pos_swa);
+        ggml_set_name(inp->self_rel_cell_pos_swa, "attn_inp_rel_cell_pos_swa");
+    }
+
     return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
 }
 
@@ -4556,9 +4581,10 @@ ggml_tensor * llm_graph_context::build_attn(
 
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+    ggml_tensor * bias_pos  = is_swa ? inp->self_rel_cell_pos_swa : inp->self_rel_cell_pos;
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
-            sinks, nullptr, kq_scale, il, bias, bias_idxs);
+            sinks, nullptr, kq_scale, il, bias, bias_idxs, bias_pos);
 }
 
 void llm_graph_context::build_dense_out(

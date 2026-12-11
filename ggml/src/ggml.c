@@ -5716,6 +5716,16 @@ void ggml_flash_attn_ext_set_bias(
     GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
 }
 
+void ggml_flash_attn_ext_set_bias_pos(
+        struct ggml_tensor * a,
+        struct ggml_tensor * pos) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(a->src[7] != NULL && a->src[5] == NULL); // an indexed bias, no kv_rows
+    GGML_ASSERT(a->src[3] && a->src[3]->ne[3] == 1);     // one stream
+    GGML_ASSERT(pos->type == GGML_TYPE_I32 && ggml_is_contiguous(pos) && ggml_nelements(pos) == a->src[7]->ne[0] + a->src[7]->ne[1]);
+    a->src[8] = pos;
+}
+
 // deprecated
 void ggml_flash_attn_ext_add_indexed_bias(
         struct ggml_tensor * a,
