@@ -442,12 +442,8 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     }
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
-    if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
-        if (a.n_tokens < 2048) {
-            return gdn_path::ar;
-        }
-        return init<16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
-    }
+    // WHY: RDNA3.5 WMMA reads operands element-wise from LDS and bf16 hi/lo splitting triples products;
+    // measured on gfx1151 (Qwen4 d=128, n_tokens=2048), chunked MMA is >2x slower than the token-serial kernel.
     if (GGML_CUDA_CC_IS_CDNA(info.cc)) {
         if (!amd_mfma_available(info.cc)) {
             return gdn_path::ar;
