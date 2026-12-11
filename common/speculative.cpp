@@ -3493,6 +3493,16 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         return nullptr;
     }
 
+    // Optional lookup-first ordering: try n-gram drafters ahead of model drafters so long context copies
+    // take the cheap lookup path while everything else falls through to the model/MTP drafter.
+    if (const char * v = getenv("LLAMA_SPEC_LOOKUP_FIRST"); v && atoi(v) != 0) {
+        std::stable_partition(impls.begin(), impls.end(), [](const auto & impl) {
+            return impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD || impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_CACHE ||
+                   impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE || impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K ||
+                   impl->type == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V;
+        });
+    }
+
     // the n-gram drafters ignore p_min, and DSpark uses it as the cutoff of its confidence head
     const bool uses_p_min = std::any_of(impls.begin(), impls.end(), [](const auto & impl) {
         switch (impl->type) {
