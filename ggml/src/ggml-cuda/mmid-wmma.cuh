@@ -1,9 +1,11 @@
 #pragma once
 #include "common.cuh"
 
-// RDNA3.5 F16-WMMA GEMM for quantized weights at prefill batch sizes.
+// AMD RDNA F16-WMMA GEMM for quantized weights at prefill batch sizes.
 // Weights are dequantized to F16 (with scale/bias folded in) and multiplied against F16 activations
-// via RDNA3 16x16x16 F16->F32 WMMA, avoiding MMQ's per-block int8 epilogue overhead.
+// via 16x16x16 F16->F32 WMMA (ggml_cuda_mma tiles, so the same code builds for RDNA3/3.5/4),
+// avoiding MMQ's per-block int8 epilogue overhead. Dispatch is currently enabled on RDNA3.5 only:
+// that is the only architecture it has been tuned and verified on.
 //
 // Two kernels, one shared decoder header (mmid-wmma-decode.cuh):
 //  1) Dense 2D-blocked kernel (256x128 or 128x128, WM=4 x WN=2 waves, swizzled LDS for A and B,
