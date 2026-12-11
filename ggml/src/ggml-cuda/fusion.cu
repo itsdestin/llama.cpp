@@ -3191,14 +3191,69 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    // Match the grouped RMS norm right after an hc_post: MUL(RMS_NORM(post), w), fused into dsv4_hc_post_norm_f32.
+    // Clean F32-only fusion: writes both the F32 residual stream and its normalized row in one kernel pass.
+    auto match_hc_post_norm = [&](int post_idx, int & skip_norm) -> ggml_tensor * {
+        skip_norm = 0;
+        const ggml_tensor * post = cgraph->nodes[post_idx];
+        int j1 = -1, j2 = -1;
+        for (int j = post_idx + 1; j < cgraph->n_nodes && j2 < 0; ++j) {
+            if (ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                continue;
+            }
+            (j1 < 0 ? j1 : j2) = j;
+        }
+        if (j2 < 0) {
+            return nullptr;
+        }
+        const ggml_tensor * rms = cgraph->nodes[j1];
+        ggml_tensor *       mul = cgraph->nodes[j2];
+        const ggml_tensor * w   = mul->src[1];
+        if (rms->op != GGML_OP_RMS_NORM || rms->src[0] != post || mul->op != GGML_OP_MUL || mul->src[0] != rms ||
+                post->src[3] != nullptr || post->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+                post->ne[1] != 4 || post->ne[0] % 4 != 0 || post->ne[0] > 4096 ||
+                !ggml_is_contiguous(post) || !ggml_is_contiguous(mul) || !ggml_are_same_shape(post, mul) ||
+                w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+                w->ne[0] != post->ne[0] || w->ne[1] != 4 || w->ne[2] != 1 ||
+                ggml_node_get_use_count(cgraph, j1) != 1 ||
+                (rms->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                (rms->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (mul->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return nullptr;
+        }
+        if (!ggml_cuda_dsv4_hc_post_vec4_ok(post) || ggml_cuda_tensors_overlap(mul, post)) {
+            return nullptr;
+        }
+        const ggml_tensor * ext[] = { post->src[0], post->src[1], post->src[2], w };
+        for (const ggml_tensor * e : ext) {
+            if (e && e != post && ggml_cuda_tensors_overlap(mul, e)) {
+                return nullptr;
+            }
+        }
+        skip_norm = j2 - post_idx;
+        return mul;
+    };
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
-        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
-        return 3;
+        int skip_norm = 0;
+        ggml_tensor * norm_mul = match_hc_post_norm(i + 3, skip_norm);
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2], norm_mul);
+        return 3 + skip_norm;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
-        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
-        return 2;
+        int skip_norm = 0;
+        ggml_tensor * norm_mul = match_hc_post_norm(i + 2, skip_norm);
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1], norm_mul);
+        return 2 + skip_norm;
+    }
+
+    if (node->op == GGML_OP_DSV4_HC_POST) {
+        int skip_norm = 0;
+        ggml_tensor * norm_mul = match_hc_post_norm(i, skip_norm);
+        if (norm_mul != nullptr) {
+            ggml_cuda_op_dsv4_hc_post(*cuda_ctx, node, nullptr, nullptr, norm_mul);
+            return skip_norm;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
@@ -3249,6 +3304,38 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op == GGML_OP_DSV4_HC_POST) {
+            const ggml_tensor * post = cgraph->nodes[i];
+            int j1 = -1, j2 = -1;
+            for (int j = i + 1; j < cgraph->n_nodes && j2 < 0; ++j) {
+                if (ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                    continue;
+                }
+                (j1 < 0 ? j1 : j2) = j;
+            }
+            if (j2 >= 0) {
+                const ggml_tensor * rms = cgraph->nodes[j1];
+                ggml_tensor *       mul = cgraph->nodes[j2];
+                const ggml_tensor * w   = mul->src[1];
+                if (rms->op == GGML_OP_RMS_NORM && rms->src[0] == post && mul->op == GGML_OP_MUL && mul->src[0] == rms &&
+                        post->src[3] == nullptr && post->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 &&
+                        post->ne[1] == 4 && post->ne[0] % 4 == 0 && post->ne[0] <= 4096 &&
+                        ggml_is_contiguous(post) && ggml_is_contiguous(mul) && ggml_are_same_shape(post, mul) &&
+                        w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
+                        w->ne[0] == post->ne[0] && w->ne[1] == 4 && w->ne[2] == 1 &&
+                        ggml_node_get_use_count(cgraph, j1) == 1 &&
+                        !(rms->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                        (rms->flags & GGML_TENSOR_FLAG_COMPUTE) && (mul->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                    // Keep post and its inputs live through mul so the fused kernel never aliases mul with them.
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(post), mul);
+                    for (int s = 0; s < 3; ++s) {
+                        if (post->src[s]) {
+                            params->add_alloc_dep(params->user_data, post->src[s], mul);
+                        }
+                    }
+                }
+            }
+        }
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
