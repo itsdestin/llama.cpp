@@ -192,3 +192,75 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
             return false;
     }
 }
+
+// WHY: on RDNA3.5, F32-weight prompt GEMMs (e.g. Qwen4 MoE router 256x2048) fall through to rocBLAS sgemm,
+// which takes ~1.3 ms per 2 GFLOP router (~51 ms/pass on Qwen4 pp2048). A plain 64x64 register-tiled F32
+// GEMM keeps exact F32 arithmetic and runs ~2x faster without any precision change.
+#define MMF32_BM 64
+#define MMF32_BN 64
+#define MMF32_BK 16
+
+static __global__ void mul_mat_f32_tiled(const float * __restrict__ A, const float * __restrict__ B, float * __restrict__ D,
+        const int K, const int M, const int N, const int64_t sA, const int64_t sB, const int64_t sD) {
+    __shared__ float As[MMF32_BK][MMF32_BM + 4];
+    __shared__ float Bs[MMF32_BK][MMF32_BN + 4];
+
+    const int t  = threadIdx.x;
+    const int lr = t / 4, lk = (t % 4) * 4;
+    const int ty = t / 16, tx = t % 16;
+    const int m0 = blockIdx.y * MMF32_BM, n0 = blockIdx.x * MMF32_BN;
+
+    const float * a = A + (int64_t) (m0 + lr) * sA + lk;
+    const float * b = B + (int64_t) (n0 + lr) * sB + lk;
+    const bool ok_a = m0 + lr < M, ok_b = n0 + lr < N;
+
+    float acc[4][4] = {};
+    float4 ra = ok_a ? *(const float4 *) a : make_float4(0, 0, 0, 0);
+    float4 rb = ok_b ? *(const float4 *) b : make_float4(0, 0, 0, 0);
+    for (int k0 = 0; k0 < K; k0 += MMF32_BK) {
+        As[lk + 0][lr] = ra.x; As[lk + 1][lr] = ra.y; As[lk + 2][lr] = ra.z; As[lk + 3][lr] = ra.w;
+        Bs[lk + 0][lr] = rb.x; Bs[lk + 1][lr] = rb.y; Bs[lk + 2][lr] = rb.z; Bs[lk + 3][lr] = rb.w;
+        __syncthreads();
+        if (k0 + MMF32_BK < K) {
+            ra = ok_a ? *(const float4 *) (a + k0 + MMF32_BK) : make_float4(0, 0, 0, 0);
+            rb = ok_b ? *(const float4 *) (b + k0 + MMF32_BK) : make_float4(0, 0, 0, 0);
+        }
+#pragma unroll
+        for (int kk = 0; kk < MMF32_BK; ++kk) {
+            const float4 av = *(const float4 *) &As[kk][ty * 4];
+            const float4 bv = *(const float4 *) &Bs[kk][tx * 4];
+            const float x[4] = { av.x, av.y, av.z, av.w }, y[4] = { bv.x, bv.y, bv.z, bv.w };
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] = fmaf(x[i], y[j], acc[i][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int m = m0 + ty * 4 + i, n = n0 + tx * 4 + j;
+            if (m < M && n < N) {
+                D[(int64_t) n * sD + m] = acc[i][j];
+            }
+        }
+    }
+}
+
+bool ggml_cuda_should_use_mmf32_tiled(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
+    return GGML_CUDA_CC_IS_RDNA3_5(cc) && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        src1->ne[1] > 16 && src0->ne[1] >= MMF32_BM && src0->ne[0] % MMF32_BK == 0 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
+        src0->nb[0] == 4 && src1->nb[0] == 4 && src0->nb[1] % 16 == 0 && src1->nb[1] % 16 == 0 &&
+        (uintptr_t) src0->data % 16 == 0 && (uintptr_t) src1->data % 16 == 0 && dst->nb[0] == 4 && ggml_get_src_scale(dst, 0) == nullptr;
+}
+
+void ggml_cuda_mul_mat_f32_tiled(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    const dim3 grid((src1->ne[1] + MMF32_BN - 1) / MMF32_BN, (src0->ne[1] + MMF32_BM - 1) / MMF32_BM);
+    mul_mat_f32_tiled<<<grid, 256, 0, ctx.stream()>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+        (int) src0->ne[0], (int) src0->ne[1], (int) src1->ne[1], src0->nb[1] / 4, src1->nb[1] / 4, dst->nb[1] / 4);
+}
