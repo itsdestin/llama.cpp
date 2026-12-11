@@ -14,10 +14,27 @@ static __global__ void moe_weighted_reduction_f32(const float * __restrict__ exp
     }
 
     const uint64_t first_row = (uint64_t) token * n_expert_used;
-    float sum[VEC] = {};
+
+    // Same arithmetic as the scalar kernel: the accumulator starts from the first weighted expert rather than from 0.0f,
+    // so that the result stays bit-identical (a 0.0f start would turn an exact -0.0f sum into +0.0f).
+    float sum[VEC];
+    auto load_weighted = [&](const uint64_t row, float * out) {
+        const float scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+        const float w     = weights[row];
+        if constexpr (VEC == 4) {
+            const float4 x = *reinterpret_cast<const float4 *>(experts + row * n_embd + col);
+            out[0] = (x.x * scale) * w;
+            out[1] = (x.y * scale) * w;
+            out[2] = (x.z * scale) * w;
+            out[3] = (x.w * scale) * w;
+        } else {
+            out[0] = (experts[row * n_embd + col] * scale) * w;
+        }
+    };
+    load_weighted(first_row, sum);
 
 #pragma unroll 8
-    for (int expert = 0; expert < n_expert_used; ++expert) {
+    for (int expert = 1; expert < n_expert_used; ++expert) {
         const uint64_t row   = first_row + expert;
         const float    scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
         const float    w     = weights[row];
