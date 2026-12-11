@@ -5194,7 +5194,7 @@ struct test_depth_mix : public test_case {
 struct test_loop_ctrl : public test_case {
     const int64_t n, r, T;
     const int views; // 1: msg is a copy of a column of a [4, n, T] tensor as build_layer() makes it, 2: cur is one too
-    const bool in_place;
+    const int in_place; // 1: dst is cur itself, 2: dst is msg itself
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5208,7 +5208,7 @@ struct test_loop_ctrl : public test_case {
         return VARS_TO_STR5(n, r, T, views, in_place);
     }
 
-    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0, bool in_place = false) :
+    test_loop_ctrl(int64_t n = 2304, int64_t r = 64, int64_t T = 1, int views = 0, int in_place = 0) :
         n(n), r(r), T(T), views(views), in_place(in_place) {}
 
     double max_nmse_err() override {
@@ -5227,9 +5227,10 @@ struct test_loop_ctrl : public test_case {
 
         // in a model dst lands on cur because ggml-alloc reuses its buffer, which is hard to reproduce here,
         // so in_place makes SUB a view of cur instead, which ggml_can_fuse_subgraph allows only for a weight
-        ggml_tensor * cur = in_place ? ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, n, T) :
+        ggml_tensor * cur = in_place == 1 ? ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, n, T) :
             views == 2 ? column(1) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
-        ggml_tensor * msg = views >= 1 ? column(2) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
+        ggml_tensor * msg = in_place == 2 ? ggml_new_tensor_2d(ctx_weights, GGML_TYPE_F32, n, T) :
+            views >= 1 ? column(2) : ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, T), 1.0f);
         ggml_tensor * wd  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*n, r);
         ggml_tensor * wg  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
         ggml_tensor * wf  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, r, n);
@@ -5245,7 +5246,16 @@ struct test_loop_ctrl : public test_case {
 
         ggml_tensor * fc  = ggml_mul(ctx, forget, cur);
         ggml_tensor * gm  = ggml_mul(ctx, gain, msg);
-        ggml_tensor * out = in_place ? ggml_add_inplace(ctx, ggml_sub_inplace(ctx, cur, fc), gm) : ggml_add(ctx, ggml_sub(ctx, cur, fc), gm);
+        ggml_tensor * out = nullptr;
+        if (in_place == 2) {
+            // the ADD writes into msg, which is what ggml-alloc does at the last use of msg: it is a view of msg, with ADD(SUB, MUL) as sources
+            out = ggml_view_tensor(ctx, msg);
+            out->op     = GGML_OP_ADD;
+            out->src[0] = ggml_sub(ctx, cur, fc);
+            out->src[1] = gm;
+        } else {
+            out = in_place ? ggml_add_inplace(ctx, ggml_sub_inplace(ctx, cur, fc), gm) : ggml_add(ctx, ggml_sub(ctx, cur, fc), gm);
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -13048,8 +13058,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // dst is cur itself, with cur read directly and msg read directly or from its column
     for (int views : { 0, 1 }) {
-        test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, views, true));
+        test_cases.emplace_back(new test_loop_ctrl(2304, 64, 4, views, 1));
     }
+    // dst is msg itself, with msg and cur read directly
+    for (int64_t T : { 1, 4 }) {
+        test_cases.emplace_back(new test_loop_ctrl(2304, 64, T, 0, 2));
+    }
+    test_cases.emplace_back(new test_loop_ctrl(257, 40, 3, 0, 2));
 
     test_cases.emplace_back(new test_dsv4_hc_comb(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_comb(17, 4));
