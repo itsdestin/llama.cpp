@@ -45,8 +45,8 @@ static int wmma_type_id(ggml_type t) {
 }
 
 #if defined(AMD_WMMA_256B_AVAILABLE)
-
 typedef float v8f __attribute__((ext_vector_type(8)));
+#endif
 
 // =================================================================================================
 // 1. Dense 2D-blocked F16-WMMA kernel
@@ -129,6 +129,7 @@ __device__ __forceinline__ uint4 load_f32x8_as_f16(const float * p) {
 // DIRECT_F32: when true, reads y as float* and converts to F16 on the fly into LDS.
 template <int TYPE, int BM_OUT, bool PAIRED, bool DIRECT_F32>
 __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a) {
+#if defined(AMD_WMMA_256B_AVAILABLE)
     using W = mmid_wq<TYPE>;
     constexpr float OUT_SCALE = mmid_out_scale<W>::v;
 
@@ -401,6 +402,10 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
             __builtin_amdgcn_wave_barrier();
         }
     }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
 }
 
 template <int TYPE, bool PAIRED, bool DIRECT_F32>
@@ -467,6 +472,7 @@ struct mmid_wmma_args {
 
 template <int TYPE, bool PAIRED>
 __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) {
+#if defined(AMD_WMMA_256B_AVAILABLE)
     using W = mmid_wq<TYPE>;
     constexpr float OUT_SCALE = mmid_out_scale<W>::v;
     constexpr int ROWS = PAIRED ? 64 : 128;
@@ -650,6 +656,10 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
             }
         }
     }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
 }
 
 template <int TYPE>
@@ -661,14 +671,11 @@ static void launch_mmid(const mmid_wmma_args & a, bool paired, int ntj, cudaStre
     }
 }
 
-#endif // defined(AMD_WMMA_256B_AVAILABLE)
-
 } // namespace
 
 bool ggml_cuda_mul_mat_id_wmma(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
-#if defined(AMD_WMMA_256B_AVAILABLE)
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
         return false;
@@ -753,16 +760,11 @@ bool ggml_cuda_mul_mat_id_wmma(
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
-#else
-    GGML_UNUSED(ctx); GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(ids); GGML_UNUSED(dst); GGML_UNUSED(fusion);
-    return false;
-#endif
 }
 
 bool ggml_cuda_mul_mat_wmma(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
-#if defined(AMD_WMMA_256B_AVAILABLE)
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
         return false;
@@ -848,15 +850,10 @@ bool ggml_cuda_mul_mat_wmma(
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
-#else
-    GGML_UNUSED(ctx); GGML_UNUSED(src0); GGML_UNUSED(src1); GGML_UNUSED(dst); GGML_UNUSED(fusion);
-    return false;
-#endif
 }
 
 bool ggml_cuda_wmma_glu_fusion_matches(
         const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int device) {
-#if defined(AMD_WMMA_256B_AVAILABLE)
     const int cc = ggml_cuda_info().devices[device].cc;
     if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
         return false;
@@ -873,15 +870,10 @@ bool ggml_cuda_wmma_glu_fusion_matches(
         return false;
     }
     return true;
-#else
-    GGML_UNUSED(up); GGML_UNUSED(gate); GGML_UNUSED(glu); GGML_UNUSED(device);
-    return false;
-#endif
 }
 
 bool ggml_cuda_should_fuse_mul_mat_wmma(
         const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int device) {
-#if defined(AMD_WMMA_256B_AVAILABLE)
     if (!ggml_cuda_wmma_glu_fusion_matches(up, gate, glu, device)) {
         return false;
     }
@@ -936,10 +928,6 @@ bool ggml_cuda_should_fuse_mul_mat_wmma(
         }
         return true;
     }
-#else
-    GGML_UNUSED(up); GGML_UNUSED(gate); GGML_UNUSED(glu); GGML_UNUSED(device);
-    return false;
-#endif
 }
 
 #else // !GGML_USE_HIP
