@@ -2330,6 +2330,15 @@ extern "C" {
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs);
 
+    // Optional shortcut for an indexed bias whose indices are a clamped distance: bias_idxs[key, query] is
+    // clamp(pos_q[query] - pos_k[key]) to [0, n_bins - 2], and n_bins - 1 outside that range.
+    // pos is I32 [n_kv + n_tokens]: the position of each key, then the position of each query.
+    // bias_idxs must still be set and consistent with pos; a backend may compute the index from pos instead of reading
+    // bias_idxs, which removes one dependent memory load per score. Single stream, no kv_rows.
+    GGML_API void ggml_flash_attn_ext_set_bias_pos(
+            struct ggml_tensor * a,
+            struct ggml_tensor * pos);
+
     GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
             "use ggml_flash_attn_ext_bias_is_indexed instead");
 

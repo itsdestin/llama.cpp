@@ -2145,15 +2145,65 @@ bool llama_kv_cache::has_cell_ext() const {
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
-    std::vector<int32_t> data(n_kv * ubatch->n_tokens);
+
+    // WHY: this table is n_kv x n_tokens (32M entries per 512-token ubatch at a 64k context, for every ubatch of a long
+    //     prompt). Write it in place when the input is in host memory (no zero-filled temporary, no second copy), and read
+    //     the cell positions once per stream so the inner loop is a plain, vectorizable subtraction and clamp.
+    std::vector<int32_t> tmp;
+    int32_t * data = (int32_t *) dst->data;
+    if (!ggml_backend_buffer_is_host(dst->buffer)) {
+        tmp.resize(n_kv * ubatch->n_tokens);
+        data = tmp.data();
+    }
+
+    // position of each cell, empty cells as INT32_MAX: their distance is negative and they get the extent bin
+    std::vector<int32_t> cell_pos;
+    uint32_t cell_pos_stream = UINT32_MAX;
+
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+        const uint32_t stream = seq_to_stream.at(ubatch->seq_id[i][0]);
+        if (stream != cell_pos_stream) {
+            const auto & cells = v_cells.at(stream);
+            cell_pos.resize(n_kv);
+            for (int64_t j = 0; j < n_kv; ++j) {
+                cell_pos[j] = cells.is_empty(j) ? INT32_MAX : cells.pos_get(j);
+            }
+            cell_pos_stream = stream;
+        }
+
+        const int64_t p = ubatch->pos[i];
+        int32_t * row = data + i*n_kv;
         for (int64_t j = 0; j < n_kv; ++j) {
-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
-            data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+            const int64_t distance = p - cell_pos[j];
+            row[j] = distance >= 0 && distance < extent ? (int32_t) distance : (int32_t) extent;
         }
     }
-    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+
+    if (!tmp.empty()) {
+        ggml_backend_tensor_set(dst, tmp.data(), 0, ggml_nbytes(dst));
+    }
+}
+
+void llama_kv_cache::set_input_rel_cell_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(n_stream == 1); // a single set of cells: the flash attention kernel reads one position array for all queries
+
+    const int64_t n_kv = dst->ne[0] - ubatch->n_tokens;
+    GGML_ASSERT(n_kv >= 0);
+
+    // WHY: same cell positions as set_input_relative_pos (empty cells at INT32_MAX give a negative distance, so they land
+    //      in the overflow bin), but the n_kv x n_tokens table is left to the kernel to evaluate.
+    std::vector<int32_t> tmp(dst->ne[0]);
+
+    const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[0][0]));
+    for (int64_t j = 0; j < n_kv; ++j) {
+        tmp[j] = cells.is_empty(j) ? INT32_MAX : cells.pos_get(j);
+    }
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        tmp[n_kv + i] = ubatch->pos[i];
+    }
+
+    ggml_backend_tensor_set(dst, tmp.data(), 0, ggml_nbytes(dst));
 }
 
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
@@ -3208,6 +3258,10 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
     return n_kv;
 }
 
+uint32_t llama_kv_cache_context::get_n_stream() const {
+    return kv->get_n_stream();
+}
+
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
@@ -3287,6 +3341,10 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+void llama_kv_cache_context::set_input_rel_cell_pos(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_rel_cell_pos(dst, ubatch);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

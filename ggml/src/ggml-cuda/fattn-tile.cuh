@@ -312,8 +312,20 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
     return 0;
 }
 
+// RDNA3.5-specific overrides. Falls through to the general RDNA table
+// for any shape not explicitly overridden here. Strix Halo (gfx1151) has
+// 1536 VGPR/SIMD; dropping nbatch_K to 64 for the DKQ=256/ncols=32 hot path
+// takes VGPR/wave 256 -> 192 (off the 256 cliff).
+static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_amd_rdna3_5(const int DKQ, const int DV, const int ncols) {
+    GGML_CUDA_FATTN_TILE_CONFIG_CASE(256, 256, 32, 256, 3,  64,  64)
+    return ggml_cuda_fattn_tile_get_config_amd_rdna(DKQ, DV, ncols);
+}
+
 static __host__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const int DV, const int ncols, const int cc) {
     if (GGML_CUDA_CC_IS_AMD(cc)) {
+        if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+            return ggml_cuda_fattn_tile_get_config_amd_rdna3_5(DKQ, DV, ncols);
+        }
         if (GGML_CUDA_CC_IS_RDNA(cc)) {
             return ggml_cuda_fattn_tile_get_config_amd_rdna(DKQ, DV, ncols);
         }
@@ -327,7 +339,9 @@ static __host__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const in
 
 static constexpr __device__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const int DV, const int ncols) {
 #ifdef GGML_USE_HIP
-#ifdef RDNA
+#ifdef RDNA3_5
+    return ggml_cuda_fattn_tile_get_config_amd_rdna3_5(DKQ, DV, ncols);
+#elif defined(RDNA)
     return ggml_cuda_fattn_tile_get_config_amd_rdna(DKQ, DV, ncols);
 #else
     return ggml_cuda_fattn_tile_get_config_amd(DKQ, DV, ncols);
@@ -385,6 +399,58 @@ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
 bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
 #endif // GGML_USE_HIP
 
+// rdna35-max WHY: the kernel reads whole block_q8_0 (34 B) units, so every row/head/batch stride must be a block multiple;
+// views into a larger cache (kv_view) can break that, and then the f16 scratch path must be used instead.
+static inline bool ggml_cuda_fattn_q8_0_strides_ok(const ggml_tensor * T) {
+    return T->nb[1] % sizeof(block_q8_0) == 0 && T->nb[2] % sizeof(block_q8_0) == 0 && T->nb[3] % sizeof(block_q8_0) == 0;
+}
+
+// q8_0 K/V can be read raw by the tile kernel when the layouts are block aligned: K requires DKQ % 64 == 0
+// (nbatch_K is a multiple of 64) and V requires DV % QK8_0 == 0. Must match the f16 scratch decision in
+// ggml_cuda_flash_attn_ext_get_alloc_size(). Compiled away when the q8_0 tile kernels are not built.
+static inline bool ggml_cuda_fattn_kv_native_q8_0(const ggml_tensor * K, const ggml_tensor * V, const ggml_tensor * dst) {
+#if GGML_CUDA_FA_Q8_0_Q8_0
+    // rdna35-max: the q8_0 reader has no row indirection, which the indexed-bias tile path needs
+    if (ggml_flash_attn_ext_has_bias(dst)) {
+        return false;
+    }
+    return K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+           K->ne[0] % 64 == 0 && V->ne[0] % QK8_0 == 0 &&
+           ggml_cuda_fattn_q8_0_strides_ok(K) && ggml_cuda_fattn_q8_0_strides_ok(V);
+#else
+    GGML_UNUSED(K);
+    GGML_UNUSED(V);
+    return false;
+#endif
+}
+
+// Asymmetric K/V (f16 K with q8_0 V); also true for the both-q8_0 case, which is checked first.
+static inline bool ggml_cuda_fattn_kv_native_v_q8_0(const ggml_tensor * K, const ggml_tensor * V, const ggml_tensor * dst) {
+#if GGML_CUDA_FA_F16_Q8_0
+    if (ggml_flash_attn_ext_has_bias(dst)) {
+        return false;
+    }
+    return V->type == GGML_TYPE_Q8_0 && V->ne[0] % QK8_0 == 0 && ggml_cuda_fattn_q8_0_strides_ok(V) &&
+           (K->type == GGML_TYPE_F16 || ggml_cuda_fattn_kv_native_q8_0(K, V, dst));
+#else
+    // rdna35-max WHY: with GGML_CUDA_FA_F16_Q8_0=0 (the default) this used to return false even for both-q8_0 K/V,
+    // so the tile case set need_f16_V=true and converted V to f16 inside the <Q8_0,Q8_0> instance, which then hit
+    // GGML_ASSERT(nb21 % sizeof(block_q8_0) == 0). The both-q8_0 case must stay native regardless of that flag.
+    return ggml_cuda_fattn_kv_native_q8_0(K, V, dst);
+#endif
+}
+
+// Whether the tile kernel needs K / V converted to f16 scratch: not when it reads q8_0 natively (raw readers need fast fp16 math).
+// One decision for ggml_cuda_flash_attn_ext_get_alloc_size() and the launch, which must agree.
+static inline void ggml_cuda_fattn_tile_need_f16(const int cc, const ggml_tensor * dst, bool & need_f16_K, bool & need_f16_V) {
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    // WHY (YouCoded): raw q8_0 readers are only enabled on RDNA3.5, the one chip they were measured on; everything else converts to f16 as stock does.
+    const bool fast_fp16 = fast_fp16_available(cc) && GGML_CUDA_CC_IS_RDNA3_5(cc);
+    need_f16_K = !(fast_fp16 && ggml_cuda_fattn_kv_native_q8_0(K, V, dst));
+    need_f16_V = !(fast_fp16 && ggml_cuda_fattn_kv_native_v_q8_0(K, V, dst));
+}
+
 // Function that performs a single iteration in for the KQ matrix multiplication:
 template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
     bool use_logit_softcap, bool oob_check, bool bias_indexed, bool use_sparse, typename T_vec_dot, typename T_K>
@@ -406,8 +472,12 @@ static __device__ __forceinline__ void flash_attn_tile_iter_KQ(
     constexpr int np    = nwarps > ncols ? nwarps/ncols : 1; // number of parallel warps per Q column
 
     constexpr int stride_tile_K = std::is_same_v<T_vec_dot, half2> ? nbatch_K/2 + cpy_ne : nbatch_K + cpy_ne;
+    // rows of a block_q8_0 tensor are addressed in QK8_0-element blocks, half2 rows in element pairs.
+    // The q8_0 reader only dequantizes to half2, so on fp32 (pre-Volta) builds the raw path is never
+    // selected at run time, see ggml_cuda_flash_attn_ext_tile().
+    constexpr int K_elems_per_value = std::is_same_v<T_K, block_q8_0> ? QK8_0 : 2;
     flash_attn_load_tile<warp_size, nwarps, nbatch_fa, nbatch_K, stride_tile_K, false, oob_check, use_sparse, bias_indexed || use_sparse, false, T_K, T_vec_dot>
-        (K_h2 + k_KQ_0/2, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
+        (K_h2 + k_KQ_0/K_elems_per_value, KV_tmp, nbatch_K/2, stride_K2, k_VKQ_0, k_VKQ_sup, rows);
     __syncthreads();
 
 #ifdef FAST_FP16_AVAILABLE
@@ -744,12 +814,12 @@ static __global__ void flash_attn_tile(
 
     // Skip unused kernel variants for faster compilation:
 
-#ifndef GCN
+#if !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
     if constexpr (use_sparse) {
         NO_DEVICE_CODE;
         return;
     }
-#endif // GCN
+#endif // !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
 
     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
 
@@ -955,11 +1025,12 @@ static __global__ void flash_attn_tile(
             if (threadIdx.x == 0) {
                 KQ_sum_combine[threadIdx.y] = KQ_sum[0];
             }
+        }
+        __syncthreads();
 
+        if (threadIdx.y % np != 0) {
             return;
         }
-
-        __syncthreads();
 
 #pragma unroll
         for (int ip = 1; ip < np; ++ip) {
@@ -1095,8 +1166,13 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
 
     const ggml_tensor * Q = dst->src[0];
 
-    const int id        = ggml_cuda_get_device();
-    const int cc        = ggml_cuda_info().devices[id].cc;
+    const int id  = ggml_cuda_get_device();
+    const int cc  = ggml_cuda_info().devices[id].cc;
+
+    // q8_0 K/V are read directly by the kernel, so the f16 scratch must not be requested
+    bool need_f16_K, need_f16_V;
+    ggml_cuda_fattn_tile_need_f16(cc, dst, need_f16_K, need_f16_V);
+
     const int warp_size = 32;
 
     constexpr size_t nbytes_shared = 0;
@@ -1123,7 +1199,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
+                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
             return;
         }
     }
@@ -1138,7 +1214,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
+                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
             return;
         }
     }
@@ -1150,7 +1226,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
+                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
             return;
         }
     }
@@ -1162,7 +1238,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
+                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
             return;
         }
     }
@@ -1174,7 +1250,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
             const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
             fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
             launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
-                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
+                (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
             return;
         }
     }
@@ -1185,7 +1261,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
         const int nbatch_fa = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, cols_per_block, cc);
         fattn_kernel_t fattn_kernel = flash_attn_tile<DKQ, DV, cols_per_block/ncols2, ncols2, use_logit_softcap, bias_indexed, type_K, type_V, use_kv_rows>;
         launch_fattn<DV, cols_per_block/ncols2, ncols2, T_K, T_V>
-            (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, true, true, false, false, warp_size);
+            (ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false, warp_size);
         return;
     }
 
@@ -1324,3 +1400,22 @@ extern DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_F16, GGML_TYPE_F16);
 extern DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_F16, GGML_TYPE_F16);
 extern DECL_FATTN_TILE_CASE(512, 512, GGML_TYPE_F16, GGML_TYPE_F16);
 extern DECL_FATTN_TILE_CASE(576, 512, GGML_TYPE_F16, GGML_TYPE_F16);
+
+// q8_0 K/V read natively by the tile kernel. The instances are only built when the corresponding
+// GGML_CUDA_FA_<type_K>_<type_V> combination is selected, the call sites are guarded by if constexpr.
+extern DECL_FATTN_TILE_CASE( 64,  64, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(128, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(192, 128, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(512, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(576, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+
+extern DECL_FATTN_TILE_CASE( 64,  64, GGML_TYPE_F16, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE( 96,  96, GGML_TYPE_F16, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(128, 128, GGML_TYPE_F16, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(192, 128, GGML_TYPE_F16, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(256, 256, GGML_TYPE_F16, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(320, 256, GGML_TYPE_F16, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(512, 512, GGML_TYPE_F16, GGML_TYPE_Q8_0);
+extern DECL_FATTN_TILE_CASE(576, 512, GGML_TYPE_F16, GGML_TYPE_Q8_0);

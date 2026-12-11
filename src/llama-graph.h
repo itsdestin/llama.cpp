@@ -840,6 +840,10 @@ public:
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
+    // the same distances as positions, in n_kv + n_batch values (ggml_flash_attn_ext_set_bias_pos); null with several streams
+    ggml_tensor * self_rel_cell_pos     = nullptr; // I32 [n_kv     + n_batch]
+    ggml_tensor * self_rel_cell_pos_swa = nullptr; // I32 [n_kv_swa + n_batch]
+
     const uint32_t extent;
     const uint32_t extent_swa;
 
@@ -1375,7 +1379,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * bias_pos = nullptr) const; // optional positions behind bias_idxs, see ggml_flash_attn_ext_set_bias_pos
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
