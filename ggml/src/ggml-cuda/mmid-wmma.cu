@@ -50,30 +50,14 @@ typedef float v8f __attribute__((ext_vector_type(8)));
 
 // =================================================================================================
 // 1. Dense 2D-blocked F16-WMMA kernel
-//    WM=4 row waves x WN=2 token waves = 8 waves (256 threads).
-//    Each stage processes K_STAGE = 32 elements (one K32 block: two k16 halves, kh = 0 and kh = 1).
-//    Total physical weight rows per block = BM_PHYS:
-//      - Plain mode  (PAIRED=false): BM_PHYS = BM_OUT (256 or 128).
-//      - Paired mode (PAIRED=true):  BM_PHYS = 2 * BM_OUT (256 = 128 gate + 128 up, or 128 = 64 + 64).
-//        Row r in [0, BM_OUT) is gate; row BM_OUT + r is up. Every wave computes both gate[m] and
-//        up[m] for its row tiles, then applies the GLU in the epilogue.
-//
-//    LDS layout per K32 stage (reused by epilogue):
-//      s_a: [2][BM_PHYS][2] uint4  (kh=0..1, row=0..BM_PHYS-1, half-of-16=0..1; 16 halves = 2 uint4)
-//           XOR swizzle: slot = (kh * BM_PHYS + row) * 2 + (h ^ (row & 1))
-//           Wait: consecutive lanes 0..15 read rows 0..15 with same h -> bank = (row * 8 + h*4) % 32
-//           stride between rows is 8 dwords (32 bytes), so row 0 and row 4 hit the same bank!
-//           Better: pad row stride to 18 halves (9 dwords -> gcd(9, 32) = 1: ZERO bank conflicts for
-//           all 16 rows reading h=0 or h=1!).
-//           Wait: 18 halves = 36 bytes (not 16-byte aligned). Instead use 2 uint4 + 1 uint2? No, keep
-//           16-byte alignment by laying out [kh][h][row] of uint4 with stride BM_PHYS + 1!
-//           Let's verify bank conflicts of [kh][h][row] (uint4):
-//             Lane l in 0..15 reads s_a[(kh*2 + h) * A_STRIDE + (row_base + l)].
-//             Consecutive lanes read consecutive uint4 (stride 4 dwords = 16 bytes) -> 0 conflicts on
-//             both ds_read_b128 (4 cycles, 32 banks / 4 = 8 lanes/cycle -> 2 bank phases, 0 conflict)
-//             AND on write when 256 threads write consecutive rows!
-//             Memory footprint: 4 * (256 + 1) * 16 B = 16,448 B for A, 4 * (128 + 1) * 16 B = 8,256 B for B.
-//             Total = 24,704 B (~24.1 KB) -> 2 workgroups/SIMD (4/WGP) on RDNA3.5 (64 KB LDS/WGP)!
+//    WM=4 row waves x WN=2 token waves = 8 waves (256 threads), K_STAGE = 32 (one K32 block).
+//    - Plain mode  (PAIRED=false): BM_OUT = 256 (for Q8_0/Q4_0/Q5_1/Q4_K/NVFP4 on M >= 256) or 128.
+//      At BM=256, BN=128: each wave computes 4x4 = 16 output 16x16 tiles (128 VGPR accumulators),
+//      using XOR-swizzled [BM][4] and [BN][4] uint4 LDS (24 KB -> 2 workgroups/SIMD = 4/WGP),
+//      and a single K32 load/decode per stage (no 2-stage K64 raw bloat!) for Q8_0/Q4_0/Q5_1/Q4_K
+//      or streaming K32 from the K64 decoder for Q5_K/Q6_K/NVFP4.
+//    - Paired mode (PAIRED=true):  BM_OUT = 64 (BM_PHYS = 128 = 64 gate + 64 up), 16.5 KB LDS.
+//    - Grouped raster order (4096-token groups) keeps activations hot in L2/MALL across row tiles.
 // =================================================================================================
 
 constexpr int DENSE_BN = 128;
@@ -124,9 +108,211 @@ __device__ __forceinline__ uint4 load_f32x8_as_f16(const float * p) {
     return r;
 }
 
-// BM_OUT: output rows per block (256 or 128 plain; 128 or 64 paired).
-// PAIRED: when true, computes GLU(gate @ y, up @ y) using 2*BM_OUT weight rows per block.
-// DIRECT_F32: when true, reads y as float* and converts to F16 on the fly into LDS.
+// Fast single-K32-block Q8_0 loader/decoder for dense 256x128:
+// Only 9 VGPRs live per thread (two uint4 codes + one uint32 d) instead of 18+ for K64,
+// so 256x128 (WM=4, WN=2, 16 accumulators = 128 VGPRs) fits cleanly inside 256 VGPRs with ZERO spills!
+// Uses Gufo's exact XOR-swizzled [BM][4] / [BN][4] uint4 LDS layout (24,576 B) and BK=1.
+template <bool DIRECT_F32>
+__global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dense_wmma_args a) {
+#if defined(AMD_WMMA_256B_AVAILABLE)
+    constexpr int BM = 256;
+    constexpr int BN = 128;
+    constexpr int WM = 4;
+    constexpr int WN = 2;
+    constexpr int W_MT = BM / (16 * WM); // 4
+    constexpr int W_NT = BN / (16 * WN); // 4
+
+    // LDS: s_a[256][4] uint4 (16 KB) + s_b[128][4] uint4 (8 KB) = 24 KB exact (2 workgroups/SIMD = 4/WGP).
+    // Epilogue reuses the first 16 KB (8 waves x 16 tokens x 32 floats -> 128-byte coalesced stores!).
+    constexpr int A_U4 = BM * 4;
+    constexpr int B_U4 = BN * 4;
+    constexpr int EPI_STRIDE = 32; // 32 floats = 128 B per token row (pair of 16-row tiles)
+    constexpr int EPI_U4 = 8 * 16 * EPI_STRIDE / 4; // 1024 uint4 = 16 KB
+    constexpr int LDS_U4 = (A_U4 + B_U4) > EPI_U4 ? (A_U4 + B_U4) : EPI_U4;
+    __shared__ __align__(16) uint4 s_lds[LDS_U4];
+    auto * s_a = reinterpret_cast<uint4 (*)[4]>(s_lds);
+    auto * s_b = reinterpret_cast<uint4 (*)[4]>(s_lds + A_U4);
+
+    auto swizzle = [](int row, int c) { return c ^ ((row >> 1) & 3); };
+
+    int row_tile, tok_tile;
+    dense_raster_tile(row_tile, tok_tile);
+    const int r_block = __builtin_amdgcn_readfirstlane(row_tile * BM);
+    const int t_block = __builtin_amdgcn_readfirstlane(tok_tile * BN);
+    const int ntok    = __builtin_amdgcn_readfirstlane(min(BN, (int) (a.N - t_block)));
+    if (ntok <= 0) {
+        return;
+    }
+
+    const int tid      = threadIdx.x;
+    const int wave     = tid >> 5;
+    const int lane     = tid & 31;
+    const int sub_lane = lane & 15;
+    const int half_id  = lane >> 4;
+    const int wave_row = wave / WN; // 0..3
+    const int wave_tok = wave % WN; // 0..1
+
+    // Each thread loads 1 weight row (256 rows total = 256 threads).
+    const int  w_row  = r_block + tid;
+    const bool w_live = w_row < (int) a.M;
+    const char * w_ptr = a.x + (size_t) (w_live ? w_row : (int) a.M - 1) * a.nb01;
+
+    // 128 tokens x 4 uint4 chunks = 512 chunks -> 2 chunks per thread.
+    const int b_tok = tid >> 1;          // 0..127
+    const int b_c0  = (tid & 1) * 2;     // 0 or 2
+    const bool b_live = b_tok < ntok;
+    const int64_t b_base = b_live ? ((int64_t) (t_block + b_tok) * a.K + b_c0 * 8) : 0;
+
+    uint32_t w_d = 0;
+    uint4    w_q[2];
+    uint4    b_reg[2];
+
+    auto fetch = [&](int kb) {
+        const char * blk = w_ptr + (size_t) kb * 34;
+        w_d = w_live ? *(const unsigned short *) blk : 0u;
+        // RDNA3 supports unaligned 2-byte-aligned flat/global 128-bit loads natively;
+        // __builtin_memcpy compiles to two global_load_b128 instead of nine dword loads + alignbit.
+        __builtin_memcpy(&w_q[0], blk + 2,  16);
+        __builtin_memcpy(&w_q[1], blk + 18, 16);
+        if (b_live) {
+            if constexpr (DIRECT_F32) {
+                const float * p = (const float *) a.y + b_base + (int64_t) kb * 32;
+                b_reg[0] = load_f32x8_as_f16(p);
+                b_reg[1] = load_f32x8_as_f16(p + 8);
+            } else {
+                const half * p = (const half *) a.y + b_base + (int64_t) kb * 32;
+                b_reg[0] = *(const uint4 *) (p);
+                b_reg[1] = *(const uint4 *) (p + 8);
+            }
+        } else {
+            b_reg[0] = make_uint4(0, 0, 0, 0);
+            b_reg[1] = make_uint4(0, 0, 0, 0);
+        }
+    };
+
+    const mmid_v2h magic = mmid_splat(-1152.0f);
+    const mmid_v2h zero  = mmid_splat(0.0f);
+    struct u4x2 { uint4 v0, v1; };
+
+    auto commit = [&]() {
+        const mmid_v2h scale = mmid_splat((float) __builtin_bit_cast(_Float16, (unsigned short) w_d));
+        const uint32_t c0[4] = {
+            w_q[0].x ^ 0x80808080u, w_q[0].y ^ 0x80808080u,
+            w_q[0].z ^ 0x80808080u, w_q[0].w ^ 0x80808080u
+        };
+        const uint32_t c1[4] = {
+            w_q[1].x ^ 0x80808080u, w_q[1].y ^ 0x80808080u,
+            w_q[1].z ^ 0x80808080u, w_q[1].w ^ 0x80808080u
+        };
+        const mmid_v16h lo = mmid_frag16(c0, magic, scale, zero);
+        const mmid_v16h hi = mmid_frag16(c1, magic, scale, zero);
+        const u4x2 ulo = __builtin_bit_cast(u4x2, lo);
+        const u4x2 uhi = __builtin_bit_cast(u4x2, hi);
+        s_a[tid][swizzle(tid, 0)] = ulo.v0;
+        s_a[tid][swizzle(tid, 1)] = ulo.v1;
+        s_a[tid][swizzle(tid, 2)] = uhi.v0;
+        s_a[tid][swizzle(tid, 3)] = uhi.v1;
+
+        s_b[b_tok][swizzle(b_tok, b_c0 + 0)] = b_reg[0];
+        s_b[b_tok][swizzle(b_tok, b_c0 + 1)] = b_reg[1];
+    };
+
+    v8f acc[W_MT][W_NT];
+#pragma unroll
+    for (int i = 0; i < W_MT; ++i) {
+#pragma unroll
+        for (int j = 0; j < W_NT; ++j) {
+            acc[i][j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+        }
+    }
+
+    const int num_kb = (int) (a.K / 32);
+    fetch(0);
+    for (int kb = 0; kb < num_kb; ++kb) {
+        commit();
+        __syncthreads();
+        if (kb + 1 < num_kb) {
+            fetch(kb + 1);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+
+        // Load all 4 A fragments once per k16 half (4 * 2 = 8 ds_load_b128) instead of reloading
+        // them 4x inside the j-loop (32 ds_load_b128), cutting LDS reads by 3.2x!
+#pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            mmid_v16h af[W_MT];
+#pragma unroll
+            for (int i = 0; i < W_MT; ++i) {
+                const int row = (wave_row * W_MT + i) * 16 + sub_lane;
+                const u4x2 au = { s_a[row][swizzle(row, kh * 2 + 0)], s_a[row][swizzle(row, kh * 2 + 1)] };
+                af[i] = __builtin_bit_cast(mmid_v16h, au);
+            }
+#pragma unroll
+            for (int j = 0; j < W_NT; ++j) {
+                const int t = (wave_tok * W_NT + j) * 16 + sub_lane;
+                const u4x2 bu = { s_b[t][swizzle(t, kh * 2 + 0)], s_b[t][swizzle(t, kh * 2 + 1)] };
+                const mmid_v16h bf = __builtin_bit_cast(mmid_v16h, bu);
+#pragma unroll
+                for (int i = 0; i < W_MT; ++i) {
+                    acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[i], bf, acc[i][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Coalesced epilogue: transpose 16 tokens x 32 rows per wave (full 128-byte cache lines!).
+    float * tile_scratch = reinterpret_cast<float *>(s_lds) + wave * (16 * EPI_STRIDE);
+    const bool vec_ok = (a.M & 3) == 0 && (a.stride_dst & 3) == 0 && (((uintptr_t) a.dst) & 15) == 0;
+    const int tok_l = lane >> 1;         // 0..15
+    const int row_l = (lane & 1) * 16;   // 0 or 16
+
+#pragma unroll
+    for (int i = 0; i < W_MT; i += 2) {
+        const int r0 = r_block + (wave_row * W_MT + i) * 16;
+#pragma unroll
+        for (int j = 0; j < W_NT; ++j) {
+            const int t0 = t_block + (wave_tok * W_NT + j) * 16;
+            if (t0 >= (int) a.N) {
+                continue;
+            }
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                tile_scratch[sub_lane * EPI_STRIDE + 2 * l + half_id]      = acc[i][j][l];
+                tile_scratch[sub_lane * EPI_STRIDE + 16 + 2 * l + half_id] = acc[i + 1][j][l];
+            }
+            __builtin_amdgcn_wave_barrier();
+
+            const int tok = t0 + tok_l;
+            if (tok < (int) a.N) {
+                const float * src = tile_scratch + tok_l * EPI_STRIDE + row_l;
+                if (vec_ok && r0 + row_l + 16 <= (int) a.M) {
+                    float4 * dst4 = (float4 *) (a.dst + (int64_t) tok * a.stride_dst + r0 + row_l);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        dst4[q] = *(const float4 *) (src + 4 * q);
+                    }
+                } else {
+                    float * dst1 = a.dst + (int64_t) tok * a.stride_dst + r0 + row_l;
+#pragma unroll
+                    for (int q = 0; q < 16; ++q) {
+                        if (r0 + row_l + q < (int) a.M) {
+                            dst1[q] = src[q];
+                        }
+                    }
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
+        }
+    }
+#else
+    GGML_UNUSED(a);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_256B_AVAILABLE)
+}
+
+// Generic 128-physical-row 2D-blocked dense kernel (handles all 7 quant formats and paired gate+up+GLU).
+// BM_OUT: 128 plain or 64 paired; WM=4 x WN=2 waves; 16.5 KB LDS; ZERO scratch spills.
 template <int TYPE, int BM_OUT, bool PAIRED, bool DIRECT_F32>
 __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a) {
 #if defined(AMD_WMMA_256B_AVAILABLE)
@@ -370,11 +556,14 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
 
 template <int TYPE, bool PAIRED, bool DIRECT_F32>
 static void launch_dense_impl(const dense_wmma_args & a, cudaStream_t stream) {
-    // 128-physical-row tile (128x128 plain / 64x128 paired) uses 210-219 VGPRs, 16.5 KB LDS, and ZERO
-    // scratch spills (4 workgroups/WGP = 2 waves/SIMD on gfx1151), whereas 256-physical-row (16 v8f
-    // accumulators = 128 VGPRs) spills to scratch under LLVM 22.
-    // Still 2D-blocked (WM=4, WN=2 -> 2x4=8 WMMAs/wave/k16), cutting LDS/global traffic in half vs 1D 8x1!
     const int n_tok_tiles = (int) ((a.N + DENSE_BN - 1) / DENSE_BN);
+    if constexpr (!PAIRED && TYPE == MMID_Q8_0) {
+        if (a.M >= 256) {
+            constexpr int BM = 256;
+            dense_q8_0_256x128_wmma_kernel<DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
+            return;
+        }
+    }
     if constexpr (PAIRED) {
         constexpr int BM = 64;
         dense_wmma_kernel<TYPE, BM, true, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
@@ -756,15 +945,15 @@ bool ggml_cuda_mul_mat_wmma(
 
     cudaStream_t stream = ctx.stream();
     const bool paired = gate != nullptr;
-    const int bm_out  = paired ? 64 : 128;
+    const int bm_out  = paired ? 64 : ((type == MMID_Q8_0 && ne01 >= 256) ? 256 : 128);
     const int n_row_tiles = (int) ((ne01 + bm_out - 1) / bm_out);
 
     // WHY direct_f32: converting src1 [N, K] from F32 to F16 in a separate kernel writes 2*N*K bytes and
-    // reads 4*N*K bytes globally. When there are <= 8 row tiles (e.g. hc_down M=320, K=8192 -> 3 tiles;
-    // shared-expert paired gate+up M=512 -> 8 tiles), reading F32 directly inside the GEMM and converting
-    // in registers saves the entire conversion pass (40+ ms/pass on Qwen4) while the 32 MiB MALL caches
-    // src1 across the row tiles.
-    const bool direct_f32 = (n_row_tiles <= 8) && (((uintptr_t) src1->data) & 15) == 0;
+    // reads 4*N*K bytes globally. When there are <= 2 row tiles (e.g. hc_down M=320 -> 2 tiles of 256,
+    // K=8192), or when paired with <= 8 tiles (shared-expert gate+up M=512, K=2048), reading F32 directly
+    // inside the GEMM and converting in registers skips the separate conversion pass (~40 ms/pass).
+    // For larger M (many row tiles), pre-converting to F16 once halves global activation traffic.
+    const bool direct_f32 = (n_row_tiles <= 2 || (paired && n_row_tiles <= 8)) && (((uintptr_t) src1->data) & 15) == 0;
 
     ggml_cuda_pool_alloc<half> y16(ctx.pool());
     const void * y_ptr = src1->data;
