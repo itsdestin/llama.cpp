@@ -11,7 +11,7 @@
 //     - 256x128 (WM=4, WN=2, 4x4=16 WMMAs/wave/k16) for M >= 256 (or Q8_0 paired gate+up+GLU, 128 output rows, M >= 1024)
 //     - 128x128 (WM=4, WN=2, 2x4=8  WMMAs/wave/k16) for narrower M (or paired gate+up+GLU with BM_OUT=64)
 //     - Swizzled LDS for decoded A fragments (weights) and B fragments (activations), K_STAGE = 32
-//       (24 KB LDS for 256x128 -> 2 workgroups/SIMD = 4/WGP), plus double-buffered register prefetch.
+//       (48 KB LDS for 256x128 = two K32 halves -> 2 workgroups/WGP), plus register prefetch of the next K64 step.
 //     - Optional DIRECT_F32 mode: loads F32 activations directly and converts to F16 on the fly into
 //       LDS, skipping the separate F32->F16 global conversion pass when row-block reuse is small
 //       (e.g. hc_down M=320, K=8192 where conversion costs ~40 ms/pass).
@@ -154,9 +154,9 @@ __device__ __forceinline__ uint4 load_f32x8_as_f16(const float * p) {
 }
 
 // Fast single-K32-block Q8_0 loader/decoder for dense 256x128:
-// Only 9 VGPRs live per thread (two uint4 codes + one uint32 d) instead of 18+ for K64,
-// so 256x128 (WM=4, WN=2, 16 accumulators = 128 VGPRs) fits cleanly inside 256 VGPRs with ZERO spills!
-// Uses Gufo's exact XOR-swizzled [BM][4] / [BN][4] uint4 LDS layout (24,576 B) and BK=1.
+// Each staged K32 block is 9 VGPRs per thread (two uint4 codes + one uint32 d) plus 8 for its activations; one K64 stage
+// (two blocks) is kept in registers, see below, so 256x128 (WM=4, WN=2, 16 accumulators = 128 VGPRs) fits inside 256 VGPRs
+// with ZERO spills! Uses Gufo's XOR-swizzled [BM][4] / [BN][4] uint4 LDS layout (24,576 B per K32 half, two halves).
 // PAIRED (fused FFN gate+up+GLU): the 256 weight rows of the tile are 128 gate rows followed by the same 128 output rows of
 // the up matrix, so each wave holds two gate and two up accumulator tiles for the same outputs and the GLU is applied in
 // registers before the store. Same LDS traffic per WMMA as the plain kernel (4 weight + 4 token fragments per 16 WMMAs).
@@ -170,16 +170,16 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     constexpr int W_MT = BM / (16 * WM); // 4
     constexpr int W_NT = BN / (16 * WN); // 4
 
-    // LDS: s_a[256][4] uint4 (16 KB) + s_b[128][4] uint4 (8 KB) = 24 KB exact (2 workgroups/SIMD = 4/WGP).
+    // LDS: two K32 halves of s_a[256][4] uint4 (16 KB) + s_b[128][4] uint4 (8 KB) = 48 KB static, i.e. two blocks per WGP.
     // Epilogue reuses the first 16 KB (8 waves x 16 tokens x 32 floats -> 128-byte coalesced stores!).
     constexpr int A_U4 = BM * 4;
     constexpr int B_U4 = BN * 4;
     constexpr int EPI_STRIDE = 32; // 32 floats = 128 B per token row (pair of 16-row tiles)
     constexpr int EPI_U4 = 8 * 16 * EPI_STRIDE / 4; // 1024 uint4 = 16 KB
-    constexpr int LDS_U4 = (A_U4 + B_U4) > EPI_U4 ? (A_U4 + B_U4) : EPI_U4;
+    constexpr int LDS_U4 = 2 * (A_U4 + B_U4); // the epilogue's 16 KB fits in the first half
     __shared__ __align__(16) uint4 s_lds[LDS_U4];
-    auto * s_a = reinterpret_cast<uint4 (*)[4]>(s_lds);
-    auto * s_b = reinterpret_cast<uint4 (*)[4]>(s_lds + A_U4);
+    auto s_a_of = [&](int h) { return reinterpret_cast<uint4 (*)[4]>(s_lds + h * (A_U4 + B_U4)); };
+    auto s_b_of = [&](int h) { return reinterpret_cast<uint4 (*)[4]>(s_lds + h * (A_U4 + B_U4) + A_U4); };
 
     auto swizzle = [](int row, int c) { return c ^ ((row >> 1) & 3); };
 
@@ -210,30 +210,39 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     const bool b_live = b_tok < ntok;
     const int64_t b_base = b_live ? ((int64_t) (t_block + b_tok) * a.K + b_c0 * 8) : 0;
 
-    uint32_t w_d = 0;
-    uint4    w_q[2];
-    uint4    b_reg[2];
+    // WHY K64 per barrier pair with one register stage: the loop is limited by the commit -> barrier -> compute chain, not by
+    //      the WMMA unit (dropping the barriers and LDS stores reaches the peak). A step of 64 K gives each global load 64 WMMAs
+    //      per wave to arrive (one step of the previous two-stage K32 scheme gave 32) with half the barriers and the same 34
+    //      registers of staging, and its 48 KB of LDS limits the kernel to two blocks per WGP by itself, which is what the
+    //      old launch-time LDS reservation did for K > 4096. Measured on gfx1151 (rig, TFLOPS): plain 4096x12288 +14%,
+    //      8192x4096 +5-14%, paired 12288x4096 +7-8% over the two-stage K32 kernel. Trade-off: at K = 2048 the old kernel's
+    //      third resident block is gone; plain stays level (12288x2048 21.6 -> 21.1 TFLOPS at N=1024, 20.1 -> 21.1 at N=512,
+    //      8192x2048 20.4 -> 20.2 / 18.4 -> 19.6) and paired gives back 3-4% of the K32 paired kernel (12288x2048 20.2 -> 19.4)
+    //      while staying 4-6% above the 64-row paired kernel it replaces (18.7 / 18.3).
+    struct blk_t { uint32_t w_d; uint4 w_q[2]; uint4 b_reg[2]; };
+    struct stage_t { blk_t k[2]; };
+    stage_t st0 = {};
 
-    auto fetch = [&](int kb) {
+    auto fetch1 = [&](blk_t & S, int kb) {
         const char * blk = w_ptr + (size_t) kb * 34;
-        w_d = w_live ? *(const unsigned short *) blk : 0u;
+        S.w_d = w_live ? *(const unsigned short *) blk : 0u;
         // RDNA3 supports unaligned 2-byte-aligned flat/global 128-bit loads natively;
         // __builtin_memcpy compiles to two global_load_b128 instead of nine dword loads + alignbit.
-        __builtin_memcpy(&w_q[0], blk + 2,  16);
-        __builtin_memcpy(&w_q[1], blk + 18, 16);
+        __builtin_memcpy(&S.w_q[0], blk + 2,  16);
+        __builtin_memcpy(&S.w_q[1], blk + 18, 16);
         if (b_live) {
             if constexpr (DIRECT_F32) {
                 const float * p = (const float *) a.y + b_base + (int64_t) kb * 32;
-                b_reg[0] = load_f32x8_as_f16(p);
-                b_reg[1] = load_f32x8_as_f16(p + 8);
+                S.b_reg[0] = load_f32x8_as_f16(p);
+                S.b_reg[1] = load_f32x8_as_f16(p + 8);
             } else {
                 const half * p = (const half *) a.y + b_base + (int64_t) kb * 32;
-                b_reg[0] = *(const uint4 *) (p);
-                b_reg[1] = *(const uint4 *) (p + 8);
+                S.b_reg[0] = *(const uint4 *) (p);
+                S.b_reg[1] = *(const uint4 *) (p + 8);
             }
         } else {
-            b_reg[0] = make_uint4(0, 0, 0, 0);
-            b_reg[1] = make_uint4(0, 0, 0, 0);
+            S.b_reg[0] = make_uint4(0, 0, 0, 0);
+            S.b_reg[1] = make_uint4(0, 0, 0, 0);
         }
     };
 
@@ -241,15 +250,19 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     const mmid_v2h zero  = mmid_splat(0.0f);
     struct u4x2 { uint4 v0, v1; };
 
-    auto commit = [&]() {
-        const mmid_v2h scale = mmid_splat((float) __builtin_bit_cast(_Float16, (unsigned short) w_d));
+    auto fetch = [&](stage_t & S, int ks) { fetch1(S.k[0], 2 * ks); fetch1(S.k[1], 2 * ks + 1); };
+
+    auto commit = [&](const blk_t & S, int h) {
+        auto s_a = s_a_of(h);
+        auto s_b = s_b_of(h);
+        const mmid_v2h scale = mmid_splat((float) __builtin_bit_cast(_Float16, (unsigned short) S.w_d));
         const uint32_t c0[4] = {
-            w_q[0].x ^ 0x80808080u, w_q[0].y ^ 0x80808080u,
-            w_q[0].z ^ 0x80808080u, w_q[0].w ^ 0x80808080u
+            S.w_q[0].x ^ 0x80808080u, S.w_q[0].y ^ 0x80808080u,
+            S.w_q[0].z ^ 0x80808080u, S.w_q[0].w ^ 0x80808080u
         };
         const uint32_t c1[4] = {
-            w_q[1].x ^ 0x80808080u, w_q[1].y ^ 0x80808080u,
-            w_q[1].z ^ 0x80808080u, w_q[1].w ^ 0x80808080u
+            S.w_q[1].x ^ 0x80808080u, S.w_q[1].y ^ 0x80808080u,
+            S.w_q[1].z ^ 0x80808080u, S.w_q[1].w ^ 0x80808080u
         };
         const mmid_v16h lo = mmid_frag16(c0, magic, scale, zero);
         const mmid_v16h hi = mmid_frag16(c1, magic, scale, zero);
@@ -260,23 +273,19 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
         s_a[tid][swizzle(tid, 2)] = uhi.v0;
         s_a[tid][swizzle(tid, 3)] = uhi.v1;
 
-        s_b[b_tok][swizzle(b_tok, b_c0 + 0)] = b_reg[0];
-        s_b[b_tok][swizzle(b_tok, b_c0 + 1)] = b_reg[1];
+        s_b[b_tok][swizzle(b_tok, b_c0 + 0)] = S.b_reg[0];
+        s_b[b_tok][swizzle(b_tok, b_c0 + 1)] = S.b_reg[1];
     };
 
     wmma_c acc[W_MT][W_NT]; // zero-initialized
 
-    const int num_kb = (int) (a.K / 32);
-    fetch(0);
-    for (int kb = 0; kb < num_kb; ++kb) {
-        commit();
-        wmma_lds_barrier();
-        if (kb + 1 < num_kb) {
-            fetch(kb + 1);
-        }
-        __builtin_amdgcn_sched_barrier(0);
+    const int num_ks = (int) (a.K / 64); // K is a multiple of 64 (checked by the caller)
+    fetch(st0, 0);
+    auto compute = [&](int h) {
+        auto s_a = s_a_of(h);
+        auto s_b = s_b_of(h);
 
-    // Load all 4 A fragments once per k16 half (24 KB LDS -> 2 WG/SIMD = 4/WGP).
+    // Load all 4 A fragments once per k16 half.
     // For narrow-M shapes (M <= 512, e.g. hc_down M=320), BM=256 only spawns 2*16 = 32 blocks
     // across 20 WGPs (only 1.6 blocks/WGP, starving wave latency hiding!), whereas BM=128 spawns
     // 3*16 = 48 blocks (2.4/WGP). So route M > 512 to 256x128 and M <= 512 to 128x128.
@@ -304,6 +313,15 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
                 }
             }
         }
+    };
+    for (int ks = 0; ks < num_ks; ++ks) {
+        commit(st0.k[0], 0);
+        commit(st0.k[1], 1);
+        wmma_lds_barrier();
+        if (ks + 1 < num_ks) { fetch(st0, ks + 1); } // registers are free once committed: the next step's loads overlap this step's WMMAs
+        __builtin_amdgcn_sched_barrier(0);
+        compute(0);
+        compute(1);
         wmma_lds_barrier();
     }
 
@@ -594,24 +612,33 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
 #endif // defined(AMD_WMMA_AVAILABLE)
 }
 
+// WHY one place: the launch and the host's tile count must agree on which kernel and tile a shape gets.
+// Q8_0 with M >= 1024 takes the 256x128 kernel (enough row tiles to saturate all 20 WGPs / 40 CUs); narrow M (e.g. hc_down
+// M=320, M=512) stays on the 128x128 generic kernel for 2x more threadblocks.
+static bool dense_uses_q8_0_256x128(const int type, const int64_t M) { return type == MMID_Q8_0 && M >= 1024; }
+
+// Output rows per dense block (the 256x128 kernel makes 128 when paired: 128 gate + 128 up rows).
+static int dense_bm_out(const int type, const int64_t M, const bool paired) {
+    if (dense_uses_q8_0_256x128(type, M)) {
+        return paired ? 128 : 256;
+    }
+    return paired ? 64 : 128;
+}
+
 template <int TYPE, bool PAIRED, bool DIRECT_F32>
 static void launch_dense_impl(const dense_wmma_args & a, cudaStream_t stream) {
     const int n_tok_tiles = (int) ((a.N + DENSE_BN - 1) / DENSE_BN);
-    if constexpr (TYPE == MMID_Q8_0) {
-        // Use 256x128 when M >= 1024 (enough row tiles to saturate all 20 WGPs / 40 CUs);
-        // keep narrow M (e.g. hc_down M=320, M=512) on 128x128 for 2x more threadblocks.
-        if (a.M >= 1024) {
-            constexpr int BM = PAIRED ? 128 : 256; // output rows per block
-            dense_q8_0_256x128_wmma_kernel<PAIRED, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
-            return;
+    const dim3 grid((a.M + dense_bm_out(TYPE, a.M, PAIRED) - 1) / dense_bm_out(TYPE, a.M, PAIRED), n_tok_tiles);
+    if (dense_uses_q8_0_256x128(TYPE, a.M)) {
+        if constexpr (TYPE == MMID_Q8_0) { // the kernel is Q8_0-only: keep other types from instantiating it
+            dense_q8_0_256x128_wmma_kernel<PAIRED, DIRECT_F32><<<grid, 256, 0, stream>>>(a);
         }
+        return;
     }
     if constexpr (PAIRED) {
-        constexpr int BM = 64;
-        dense_wmma_kernel<TYPE, BM, true, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
+        dense_wmma_kernel<TYPE, 64, true, DIRECT_F32><<<grid, 256, 0, stream>>>(a);
     } else {
-        constexpr int BM = 128;
-        dense_wmma_kernel<TYPE, BM, false, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
+        dense_wmma_kernel<TYPE, 128, false, DIRECT_F32><<<grid, 256, 0, stream>>>(a);
     }
 }
 
@@ -998,7 +1025,10 @@ bool ggml_cuda_mul_mat_wmma(
     const bool paired = gate != nullptr;
     // WHY paired Q8_0 uses 128 output rows (256 physical): each wave then issues 8 LDS fragment loads per 16 WMMAs instead of
     //     6 per 8 with 64 rows; per-WMMA LDS traffic is what limits these kernels (rig: +5-12%).
-    const int bm_out  = type == MMID_Q8_0 && ne01 >= 1024 ? (paired ? 128 : 256) : (paired ? 64 : 128);
+    // WHY the 256x128 kernel starts at M >= 1024 for paired as for plain: paired M = 1024..2048 (8-16 row tiles) measured at or
+    //     above the 64-row kernel in 11 of 12 shapes (K = 2048/4096, N = 512/1024, e.g. 1024x4096 15.1 -> 18.5 TFLOPS at N=512);
+    //     the one loss was 2048x2048 at N=1024 (17.9 -> 16.6), so the existing threshold is kept.
+    const int bm_out  = dense_bm_out(type, ne01, paired);
     const int n_row_tiles = (int) ((ne01 + bm_out - 1) / bm_out);
 
     // WHY direct_f32: for hc_down (M=320, K=8192 -> 3 tiles of 128), reading F32 directly inside
