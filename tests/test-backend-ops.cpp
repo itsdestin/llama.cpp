@@ -13124,6 +13124,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Q8_0 gate GEMM with 4*n_embd % 256 == 0 and >= 64 tokens: the gfx1151 WMMA kernel folds the gated pre-mix into
+    // its epilogue (200 tokens leaves a partial token tile)
+    for (int64_t n_tokens : {64, 200}) {
+        test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q8_0, 256, n_tokens, true, true));
+    }
+    // Qwen3.8-Flash-Next width: K = 4 * 2560 > 4096 takes the capped-LDS launch
+    test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q8_0, 2560, 64, true, true));
+
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)
         test_cases.emplace_back(new test_top_k_mask(type));

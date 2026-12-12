@@ -2648,6 +2648,23 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// MUL_MAT -> RESHAPE -> DSV4_HC_PRE (gated) of a hyper-connection mix (qwen4exp): the gate GEMM folds the pre-mix into its
+// epilogue, so the [4*n_embd, tokens] gate is never written and read back.
+// Returns the pre node when the three nodes match structurally (the GEMM shape checks are in the kernel wrapper).
+static ggml_tensor * ggml_cuda_match_hc_gate_pre(const ggml_cgraph * cgraph, int i) {
+    if (i + 2 >= cgraph->n_nodes || !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE }, { i + 2 })) {
+        return nullptr;
+    }
+    const ggml_tensor * mm   = cgraph->nodes[i];
+    const ggml_tensor * view = cgraph->nodes[i + 1];
+    ggml_tensor *       pre  = cgraph->nodes[i + 2];
+    if (view->src[0] != mm || pre->src[1] != view || pre->src[0] == view || ggml_get_src_scale(mm, 0) ||
+            ggml_get_op_params_i32(pre, 1) == 0) {
+        return nullptr;
+    }
+    return pre;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2676,6 +2693,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
+
+    if (node->op == GGML_OP_MUL_MAT && !scaled_mm) {
+        ggml_tensor * pre = ggml_cuda_match_hc_gate_pre(cgraph, i);
+        const int     out = i + 2;
+        // the fused kernel writes pre while the GEMM still reads its sources, so pre must not overlap any of them
+        if (pre && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out, 1) && ggml_cuda_mul_mat_wmma_hc_pre(*cuda_ctx, node, pre)) {
+            return 2;
+        }
+    }
 
     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
@@ -3363,6 +3389,12 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                         }
                     }
                 }
+            }
+        }
+        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
+            // keep the GEMM's activations alive until the pre-mix it is fused into, so its output cannot alias them
+            if (ggml_tensor * pre = ggml_cuda_match_hc_gate_pre(cgraph, i)) {
+                params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], pre);
             }
         }
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).

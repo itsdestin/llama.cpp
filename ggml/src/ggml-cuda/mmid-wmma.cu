@@ -101,6 +101,13 @@ struct dense_wmma_args {
     const float * gate_scale;
     ggml_glu_op  glu_op;
     float        glu_limit;
+    // Hyper-connection gate epilogue (dense_q8_0_256x128_wmma_kernel<.., HC_PRE=true> only): dst becomes the mixed
+    // [n_embd, N] stream instead of the [M, N] GEMM result, see the epilogue there.
+    const float * hc_x;      // normalized streams [n_embd, 4, N] (float strides below)
+    int64_t      hc_sx1;     // stride between streams
+    int64_t      hc_sx2;     // stride between tokens
+    int64_t      hc_n_embd;  // M / 4
+    float        hc_scale;   // 1 / 4
 };
 
 // WHY a barrier that orders only LDS: __syncthreads() is also a global-memory fence, so on AMD it waits for every
@@ -162,7 +169,14 @@ __device__ __forceinline__ uint4 load_f32x8_as_f16(const float * p) {
 // Each staged K32 block is 9 VGPRs per thread (two uint4 codes + one uint32 d; two stages are kept, see below),
 // so 256x128 (WM=4, WN=2, 16 accumulators = 128 VGPRs) fits cleanly inside 256 VGPRs with ZERO spills!
 // Uses Gufo's exact XOR-swizzled [BM][4] / [BN][4] uint4 LDS layout (24,576 B) and BK=1.
-template <bool DIRECT_F32>
+// HC_PRE: the GEMM computes the hyper-connection gate (rows = 4 streams x n_embd) and the epilogue folds the whole
+// DSV4_HC_PRE into the tile: mixed[e] = scale * sum_s xn[s][e] * sigmoid(gate[s][e]). The gate never reaches memory,
+// which saves its F32 write and read-back (2 x 4*n_embd floats per token, as much traffic as the rest of the pre-mix:
+// Qwen4-35B-A3B pp2048, same binary fused vs unfused, ABBA: +2.7% at ub512, +1.5% at ub1024; the DSV4_HC_PRE kernel
+// (3.2% of the pass) is gone and the GEMM epilogue costs no measurable extra time).
+// To make the four streams of one column land in the same tile the weight rows are loaded interleaved: tile row
+// u = 4*e + s reads weight row s*n_embd + e, so each lane's 16 consecutive epilogue rows are 4 columns x 4 streams.
+template <bool DIRECT_F32, bool HC_PRE = false>
 __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dense_wmma_args a) {
 #if defined(AMD_WMMA_AVAILABLE)
     constexpr int BM = 256;
@@ -201,8 +215,9 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     const int wave_tok = wave % WN; // 0..1
 
     // Each thread loads 1 weight row (256 rows total = 256 threads).
-    const int  w_row  = r_block + tid;
-    const bool w_live = w_row < (int) a.M;
+    const int  tile_row = r_block + tid;
+    const bool w_live   = tile_row < (int) a.M;
+    const int  w_row    = HC_PRE ? (tile_row & 3) * (int) a.hc_n_embd + (tile_row >> 2) : tile_row;
     const char * w_ptr = a.x + (size_t) (w_live ? w_row : (int) a.M - 1) * a.nb01;
 
     // 128 tokens x 4 uint4 chunks = 512 chunks -> 2 chunks per thread.
@@ -339,7 +354,22 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
             const int tok = t0 + tok_l;
             if (tok < (int) a.N) {
                 const float * src = tile_scratch + tok_l * EPI_STRIDE + row_l;
-                if (vec_ok && r0 + row_l + 16 <= (int) a.M) {
+                if constexpr (HC_PRE) {
+                    // src[4*c + s] = gate of stream s, column e0 + c; the host guarantees M % 256 == 0 and 16-byte alignment.
+                    const int e0 = (r0 + row_l) >> 2;
+                    const float * xs = a.hc_x + (int64_t) tok * a.hc_sx2 + e0;
+                    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        const float4 xv = *(const float4 *) (xs + s * a.hc_sx1);
+                        sum.x += xv.x * (1.0f / (1.0f + expf(-src[0 * 4 + s])));
+                        sum.y += xv.y * (1.0f / (1.0f + expf(-src[1 * 4 + s])));
+                        sum.z += xv.z * (1.0f / (1.0f + expf(-src[2 * 4 + s])));
+                        sum.w += xv.w * (1.0f / (1.0f + expf(-src[3 * 4 + s])));
+                    }
+                    *(float4 *) (a.dst + (int64_t) tok * a.stride_dst + e0) =
+                        make_float4(a.hc_scale * sum.x, a.hc_scale * sum.y, a.hc_scale * sum.z, a.hc_scale * sum.w);
+                } else if (vec_ok && r0 + row_l + 16 <= (int) a.M) {
                     float4 * dst4 = (float4 *) (a.dst + (int64_t) tok * a.stride_dst + r0 + row_l);
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
@@ -1040,6 +1070,63 @@ bool ggml_cuda_mul_mat_wmma(
     return true;
 }
 
+// Gate GEMM of a gated hyper-connection pre-mix with the DSV4_HC_PRE folded into its epilogue (see HC_PRE in the kernel).
+// mm: MUL_MAT(Q8_0 weights [K, 4*n_embd], src1 [K, N]); pre: gated DSV4_HC_PRE(xn [n_embd, 4, N], reshape of mm).
+// Returns false without launching anything when the shapes are not covered; the caller then runs both ops unfused.
+bool ggml_cuda_mul_mat_wmma_hc_pre(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre) {
+    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+    static const int disabled = [] { const char * s = getenv("GGML_CUDA_DENSE_WMMA"); return s && atoi(s) == 0 ? 1 : 0; }();
+    if (!GGML_CUDA_CC_IS_GFX1151(cc) || disabled) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const ggml_tensor * xn   = pre->src[0];
+    const int64_t n_embd = xn->ne[0];
+    const int64_t n_tok  = src1->ne[1];
+    // rows = 4 streams x n_embd must tile exactly by 256 so that all four streams of a column sit in one tile
+    if (src0->type != GGML_TYPE_Q8_0 || src1->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 ||
+        src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+        src0->ne[0] % 64 != 0 || src0->nb[0] != ggml_type_size(src0->type) ||
+        src1->nb[0] != sizeof(float) || src1->nb[1] != src1->ne[0] * sizeof(float) || n_tok < 64) {
+        return false;
+    }
+    if (xn->type != GGML_TYPE_F32 || pre->type != GGML_TYPE_F32 || ggml_get_op_params_i32(pre, 1) == 0 ||
+        xn->ne[1] != 4 || xn->ne[2] != n_tok || xn->ne[3] != 1 || src0->ne[1] != 4 * n_embd || (4 * n_embd) % 256 != 0 ||
+        pre->ne[0] != n_embd || pre->ne[1] != n_tok || pre->ne[2] != 1 ||
+        xn->nb[0] != sizeof(float) || xn->nb[1] % 16 != 0 || xn->nb[2] % 16 != 0 || (uintptr_t) xn->data % 16 != 0 ||
+        pre->nb[0] != sizeof(float) || pre->nb[1] % 16 != 0 || (uintptr_t) pre->data % 16 != 0) {
+        return false;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool_alloc<half> y16(ctx.pool(), src1->ne[0] * n_tok);
+    ggml_get_to_fp16_cuda(GGML_TYPE_F32)(src1->data, y16.get(), src1->ne[0] * n_tok, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    dense_wmma_args a = {};
+    a.x          = (const char *) src0->data;
+    a.y          = y16.get();
+    a.dst        = (float *) pre->data;
+    a.K          = src0->ne[0];
+    a.M          = src0->ne[1];
+    a.N          = n_tok;
+    a.nb01       = src0->nb[1];
+    a.stride_dst = pre->nb[1] / sizeof(float);
+    a.hc_x       = (const float *) xn->data;
+    a.hc_sx1     = xn->nb[1] / sizeof(float);
+    a.hc_sx2     = xn->nb[2] / sizeof(float);
+    a.hc_n_embd  = n_embd;
+    a.hc_scale   = ggml_get_op_params_f32(pre, 0);
+
+    // same block-per-WGP cap as launch_dense_impl (long rows evict each other's streams from L2/MALL)
+    const size_t lds_cap = a.K > 4096 ? 20480 : 0;
+    dense_q8_0_256x128_wmma_kernel<false, true><<<dim3((a.M + 255) / 256, (int) ((a.N + DENSE_BN - 1) / DENSE_BN)), 256, lds_cap, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 bool ggml_cuda_wmma_glu_fusion_matches(
         const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int device) {
     const int cc = ggml_cuda_info().devices[device].cc;
@@ -1129,6 +1216,10 @@ bool ggml_cuda_mul_mat_id_wmma(
 bool ggml_cuda_mul_mat_wmma(
         ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
         const ggml_cuda_mm_fusion_args_host *) {
+    return false;
+}
+
+bool ggml_cuda_mul_mat_wmma_hc_pre(ggml_backend_cuda_context &, const ggml_tensor *, ggml_tensor *) {
     return false;
 }
 

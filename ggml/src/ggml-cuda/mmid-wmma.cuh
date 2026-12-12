@@ -30,3 +30,8 @@ bool ggml_cuda_wmma_glu_fusion_matches(
 // Runtime dispatch check (also verifies batch size, alignment, and scale layout).
 bool ggml_cuda_should_fuse_mul_mat_wmma(
         const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int device);
+
+// Gate GEMM of a gated hyper-connection pre-mix (MUL_MAT -> DSV4_HC_PRE) with the pre-mix folded into the GEMM epilogue.
+// Writes pre's output; returns false without launching anything when the shapes are not covered.
+bool ggml_cuda_mul_mat_wmma_hc_pre(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre);
