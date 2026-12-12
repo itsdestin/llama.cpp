@@ -103,6 +103,24 @@ struct dense_wmma_args {
     float        glu_limit;
 };
 
+// WHY a barrier that orders only LDS: __syncthreads() is also a global-memory fence, so on AMD it waits for every
+// outstanding global load (s_waitcnt vmcnt(0)) before s_barrier. The main loops below issue the next stage's global
+// loads into registers and then hit a barrier that only has to separate LDS writes from LDS reads; the full fence made
+// every prefetch land before that barrier, so loads could never stay in flight across a K step. These loops never
+// share global memory through the barrier (results are written once, after the loop), so an LDS-scoped
+// release/acquire around s_barrier is the exact ordering they need (keep it so: no direct-to-LDS global loads here,
+// those are counted by vmcnt and would need the full fence). The address-space-scoped fence needs clang >= 19;
+// older toolchains fall back to the full __syncthreads(), which is correct, only slower.
+static __device__ __forceinline__ void wmma_lds_barrier() {
+#if defined(__clang_major__) && __clang_major__ >= 19
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 // Grouped raster over (row_tiles, tok_tiles): sweeps all row tiles within 4096-token groups so
 // activations stay hot in L2/MALL across row tiles.
 __device__ __forceinline__ void dense_raster_tile(int & row_tile, int & tok_tile) {
@@ -248,7 +266,7 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     fetch(0);
     for (int kb = 0; kb < num_kb; ++kb) {
         commit();
-        __syncthreads();
+        wmma_lds_barrier();
         if (kb + 1 < num_kb) {
             fetch(kb + 1);
         }
@@ -281,7 +299,7 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
                 }
             }
         }
-        __syncthreads();
+        wmma_lds_barrier();
     }
 
     // Coalesced epilogue: transpose 16 tokens x 32 rows per wave (full 128-byte cache lines!).
@@ -476,10 +494,10 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
         for (int i = 0; i < 2; ++i) {
             s_b[b_slot[i]] = b_buf[i];
         }
-        __syncthreads();
+        wmma_lds_barrier();
         fetch_act(s * 64 + 32, b_buf);
         compute_k32();
-        __syncthreads();
+        wmma_lds_barrier();
 
         // ---- kb = 1 (K = 64*s + 32 .. 64*s + 63) ----
         if (w_active) {
@@ -491,7 +509,7 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
         for (int i = 0; i < 2; ++i) {
             s_b[b_slot[i]] = b_buf[i];
         }
-        __syncthreads();
+        wmma_lds_barrier();
         if (s + 1 < ns) {
             if (w_active) {
                 wq.load(xw, s + 1, raw_cur, raw_cur);
@@ -499,7 +517,7 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
             fetch_act((s + 1) * 64, b_buf);
         }
         compute_k32();
-        __syncthreads();
+        wmma_lds_barrier();
     }
 
     // ---- Coalesced epilogue (256-bit aligned 128-byte stores where possible) ----
@@ -700,7 +718,7 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
         for (int i = 0; i < 4; ++i) {
             s_act[a_slot[i]] = a_data[i];
         }
-        __syncthreads();
+        wmma_lds_barrier();
         if (s + 1 < ns) {
             wq.load(xw, s + 1, cur, nxt);
 #pragma unroll
@@ -732,7 +750,7 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
                 mma(acc[j], a_hi, b_hi);
             }
         }
-        __syncthreads();
+        wmma_lds_barrier();
     };
 
     for (int s = 0; s < ns; s += 2) {
