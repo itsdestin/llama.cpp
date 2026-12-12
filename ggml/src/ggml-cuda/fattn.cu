@@ -892,6 +892,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (vec_rows) {
             return BEST_FATTN_KERNEL_VEC;
         }
+        // WHY (YouCoded): 1-query decode on gfx1151 padded into the 16-column WMMA tile loses to the vec kernel (~20 us fixed
+        // cost per call), and the vec kernel reads f16 K/V through kv_rows too. Measured on Qwen4 tg128: -1.4% -> stock or better,
+        // pp2048 unchanged.
+        if (GGML_CUDA_CC_IS_GFX1151(cc) && Q->ne[1] == 1 && logit_softcap == 0.0f && n_kv % FATTN_KQ_STRIDE == 0 &&
+                ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
         // WHY (YouCoded): this softcap head-size limit exists only for the gfx1151 WMMA kv_rows path; NVIDIA keeps stock behaviour
         // (stock never declined here), so supports_op must not decline anything stock accepts.
         if (GGML_CUDA_CC_IS_GFX1151(cc) && logit_softcap != 0.0f && Q->ne[0] != 128 && Q->ne[0] != 256 && Q->ne[0] != 512) {
