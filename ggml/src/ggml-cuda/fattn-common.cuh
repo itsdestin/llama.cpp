@@ -1606,8 +1606,16 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
-        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
+    // WHY (YouCoded, gfx1151 prompt processing): the indexed bias no longer excludes the scan. A masked entry (-inf) stays -inf after the
+    //     finite bias is added, so a block that is all -inf in the mask is skipped just as without bias.
+    //     Skipping is exact because exp(-inf) = 0 for a finite bias; a NaN bias on a masked entry would now give 0 instead of NaN
+    //     (a deliberate, harmless difference). The bias kernels (Inkling 2)
+    //     never skipped anything, although their prompts are causal and most of their evaluations use a sliding window.
+    // WHY: the batch-size threshold is one K/V stride instead of 1024. A causal 512-token batch (the default -ub) already has fully
+    //     masked 256-key blocks above the diagonal, the scan is one tiny kernel per attention call, and decode batches (<= 256) still skip it.
+    //     Measured on Inkling 2 Mini, see the commit message.
+    const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] > FATTN_KQ_STRIDE || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
