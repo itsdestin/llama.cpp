@@ -3243,6 +3243,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 (rms->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (mul->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             return nullptr;
         }
+        // WHY (review): the fused kernel does float4 loads on the norm weight and float4 stores on the MUL output, but vec4_ok only
+        // checks x, residual and dst. A misaligned weight or output (e.g. a view into a larger buffer) must decline the fusion.
+        if ((uintptr_t) w->data % 16 != 0 || (uintptr_t) mul->data % 16 != 0 ||
+                w->nb[1] % 16 != 0 || mul->nb[1] % 16 != 0 || mul->nb[2] % 16 != 0) {
+            return nullptr;
+        }
         if (!ggml_cuda_dsv4_hc_post_vec4_ok(post) || ggml_cuda_tensors_overlap(mul, post)) {
             return nullptr;
         }
