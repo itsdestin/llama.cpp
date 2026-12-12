@@ -975,7 +975,9 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
                     const half2 d = __half2half2(blk->d);
 #pragma unroll
                     for (int l = 0; l < QK8_0; l += 2) {
-                        dst[l/2] = d * make_half2(blk->qs[l + 0], blk->qs[l + 1]);
+                        // WHY (review): int8 -> __half is an ambiguous implicit conversion on older nvcc and MUSA; go through float
+                        // (the same make_half2(float, float) the rest of the flash-attention code uses). int8 is exact in float and fp16.
+                        dst[l/2] = d * make_half2((float) blk->qs[l + 0], (float) blk->qs[l + 1]);
                     }
                 }
             }
