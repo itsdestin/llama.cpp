@@ -103,17 +103,40 @@ struct dense_wmma_args {
     float        glu_limit;
 };
 
-// Grouped raster over (row_tiles, tok_tiles): sweeps all row tiles within 4096-token groups so
+// WHY a barrier that orders only LDS: __syncthreads() is also a global-memory fence, so on AMD it waits for every
+// outstanding global load (s_waitcnt vmcnt(0)) before s_barrier. The main loops below issue the next stage's global
+// loads into registers and then hit a barrier that only has to separate LDS writes from LDS reads; the full fence made
+// every prefetch land before that barrier, so loads could never stay in flight across a K step. These loops never
+// share global memory through the barrier (results are written once, after the loop), so an LDS-scoped
+// release/acquire around s_barrier is the exact ordering they need (keep it so: no direct-to-LDS global loads here,
+// those are counted by vmcnt and would need the full fence). The address-space-scoped fence needs clang >= 19;
+// older toolchains fall back to the full __syncthreads(), which is correct, only slower.
+static __device__ __forceinline__ void wmma_lds_barrier() {
+#if defined(__clang_major__) && __clang_major__ >= 19
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+// Grouped raster over (row_tiles, tok_tiles): sweeps all row tiles within a group of token tiles so the group's
 // activations stay hot in L2/MALL across row tiles.
-__device__ __forceinline__ void dense_raster_tile(int & row_tile, int & tok_tile) {
-    constexpr int GROUP_TILES = 4096 / DENSE_BN; // 32 token tiles = 4096 tokens
+// WHY the group size depends on K: every row tile re-reads the group's activations (group tokens x K halves), so they
+// must fit in L2/MALL (32 MB on gfx1151) next to the streamed weights. A fixed 4096-token group did not for long rows
+// (K = 17408 at a 2048-token ubatch: 71 MB), so a large ubatch re-read them from DRAM and ran slower than a small one
+// (Q6_K 5120x17408: 10.9 TFLOPS at ubatch 2048 vs 14.3 at 512). 16 MB of activations per group measured best.
+static constexpr int64_t DENSE_RASTER_ACT_BYTES = int64_t(16) << 20;
+__device__ __forceinline__ void dense_raster_tile(int & row_tile, int & tok_tile, const int64_t K) {
+    const int group_tiles = max(1, (int) min((int64_t) (4096 / DENSE_BN), DENSE_RASTER_ACT_BYTES / (K * (int64_t) sizeof(half) * DENSE_BN)));
     const int n_row_tiles = gridDim.x;
     const int n_tok_tiles = gridDim.y;
     const int linear      = blockIdx.y * n_row_tiles + blockIdx.x;
-    const int per_group   = GROUP_TILES * n_row_tiles;
+    const int per_group   = group_tiles * n_row_tiles;
     const int group       = linear / per_group;
-    const int tok_first   = group * GROUP_TILES;
-    const int group_w     = min(GROUP_TILES, n_tok_tiles - tok_first);
+    const int tok_first   = group * group_tiles;
+    const int group_w     = min(group_tiles, n_tok_tiles - tok_first);
     const int rem         = linear - group * per_group;
     tok_tile = tok_first + (rem % group_w);
     row_tile = rem / group_w;
@@ -136,7 +159,7 @@ __device__ __forceinline__ uint4 load_f32x8_as_f16(const float * p) {
 }
 
 // Fast single-K32-block Q8_0 loader/decoder for dense 256x128:
-// Only 9 VGPRs live per thread (two uint4 codes + one uint32 d) instead of 18+ for K64,
+// Each staged K32 block is 9 VGPRs per thread (two uint4 codes + one uint32 d; two stages are kept, see below),
 // so 256x128 (WM=4, WN=2, 16 accumulators = 128 VGPRs) fits cleanly inside 256 VGPRs with ZERO spills!
 // Uses Gufo's exact XOR-swizzled [BM][4] / [BN][4] uint4 LDS layout (24,576 B) and BK=1.
 template <bool DIRECT_F32>
@@ -149,7 +172,7 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     constexpr int W_MT = BM / (16 * WM); // 4
     constexpr int W_NT = BN / (16 * WN); // 4
 
-    // LDS: s_a[256][4] uint4 (16 KB) + s_b[128][4] uint4 (8 KB) = 24 KB exact (2 workgroups/SIMD = 4/WGP).
+    // LDS: s_a[256][4] uint4 (16 KB) + s_b[128][4] uint4 (8 KB) = 24 KB static (occupancy: see the launch's lds_cap).
     // Epilogue reuses the first 16 KB (8 waves x 16 tokens x 32 floats -> 128-byte coalesced stores!).
     constexpr int A_U4 = BM * 4;
     constexpr int B_U4 = BN * 4;
@@ -163,7 +186,7 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     auto swizzle = [](int row, int c) { return c ^ ((row >> 1) & 3); };
 
     int row_tile, tok_tile;
-    dense_raster_tile(row_tile, tok_tile);
+    dense_raster_tile(row_tile, tok_tile, a.K);
     const int r_block = __builtin_amdgcn_readfirstlane(row_tile * BM);
     const int t_block = __builtin_amdgcn_readfirstlane(tok_tile * BN);
     const int ntok    = __builtin_amdgcn_readfirstlane(min(BN, (int) (a.N - t_block)));
@@ -188,30 +211,34 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     const bool b_live = b_tok < ntok;
     const int64_t b_base = b_live ? ((int64_t) (t_block + b_tok) * a.K + b_c0 * 8) : 0;
 
-    uint32_t w_d = 0;
-    uint4    w_q[2];
-    uint4    b_reg[2];
+    // WHY: two register stages. Block kb+2 is fetched during step kb, and its data is first needed at the start of step
+    //      kb+1 (the st0 = st1 copy), so the loads have a whole step of WMMA work plus the LDS commit to arrive. One step
+    //      of WMMA work (32 WMMAs per wave) is shorter than the DRAM latency on gfx1151 (removing the global loads made the
+    //      kernel 15-63% faster); with one stage the loads only had the WMMAs of the same step. Measured on gfx1151:
+    //      +3-15% over one stage on Qwen/Granite shapes. Requires the LDS-only barrier below, or the loads drain anyway.
+    struct stage_t { uint32_t w_d; uint4 w_q[2]; uint4 b_reg[2]; };
+    stage_t st0 = {}, st1 = {};
 
-    auto fetch = [&](int kb) {
+    auto fetch = [&](stage_t & S, int kb) {
         const char * blk = w_ptr + (size_t) kb * 34;
-        w_d = w_live ? *(const unsigned short *) blk : 0u;
+        S.w_d = w_live ? *(const unsigned short *) blk : 0u;
         // RDNA3 supports unaligned 2-byte-aligned flat/global 128-bit loads natively;
         // __builtin_memcpy compiles to two global_load_b128 instead of nine dword loads + alignbit.
-        __builtin_memcpy(&w_q[0], blk + 2,  16);
-        __builtin_memcpy(&w_q[1], blk + 18, 16);
+        __builtin_memcpy(&S.w_q[0], blk + 2,  16);
+        __builtin_memcpy(&S.w_q[1], blk + 18, 16);
         if (b_live) {
             if constexpr (DIRECT_F32) {
                 const float * p = (const float *) a.y + b_base + (int64_t) kb * 32;
-                b_reg[0] = load_f32x8_as_f16(p);
-                b_reg[1] = load_f32x8_as_f16(p + 8);
+                S.b_reg[0] = load_f32x8_as_f16(p);
+                S.b_reg[1] = load_f32x8_as_f16(p + 8);
             } else {
                 const half * p = (const half *) a.y + b_base + (int64_t) kb * 32;
-                b_reg[0] = *(const uint4 *) (p);
-                b_reg[1] = *(const uint4 *) (p + 8);
+                S.b_reg[0] = *(const uint4 *) (p);
+                S.b_reg[1] = *(const uint4 *) (p + 8);
             }
         } else {
-            b_reg[0] = make_uint4(0, 0, 0, 0);
-            b_reg[1] = make_uint4(0, 0, 0, 0);
+            S.b_reg[0] = make_uint4(0, 0, 0, 0);
+            S.b_reg[1] = make_uint4(0, 0, 0, 0);
         }
     };
 
@@ -219,15 +246,15 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     const mmid_v2h zero  = mmid_splat(0.0f);
     struct u4x2 { uint4 v0, v1; };
 
-    auto commit = [&]() {
-        const mmid_v2h scale = mmid_splat((float) __builtin_bit_cast(_Float16, (unsigned short) w_d));
+    auto commit = [&](const stage_t & S) {
+        const mmid_v2h scale = mmid_splat((float) __builtin_bit_cast(_Float16, (unsigned short) S.w_d));
         const uint32_t c0[4] = {
-            w_q[0].x ^ 0x80808080u, w_q[0].y ^ 0x80808080u,
-            w_q[0].z ^ 0x80808080u, w_q[0].w ^ 0x80808080u
+            S.w_q[0].x ^ 0x80808080u, S.w_q[0].y ^ 0x80808080u,
+            S.w_q[0].z ^ 0x80808080u, S.w_q[0].w ^ 0x80808080u
         };
         const uint32_t c1[4] = {
-            w_q[1].x ^ 0x80808080u, w_q[1].y ^ 0x80808080u,
-            w_q[1].z ^ 0x80808080u, w_q[1].w ^ 0x80808080u
+            S.w_q[1].x ^ 0x80808080u, S.w_q[1].y ^ 0x80808080u,
+            S.w_q[1].z ^ 0x80808080u, S.w_q[1].w ^ 0x80808080u
         };
         const mmid_v16h lo = mmid_frag16(c0, magic, scale, zero);
         const mmid_v16h hi = mmid_frag16(c1, magic, scale, zero);
@@ -238,23 +265,18 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
         s_a[tid][swizzle(tid, 2)] = uhi.v0;
         s_a[tid][swizzle(tid, 3)] = uhi.v1;
 
-        s_b[b_tok][swizzle(b_tok, b_c0 + 0)] = b_reg[0];
-        s_b[b_tok][swizzle(b_tok, b_c0 + 1)] = b_reg[1];
+        s_b[b_tok][swizzle(b_tok, b_c0 + 0)] = S.b_reg[0];
+        s_b[b_tok][swizzle(b_tok, b_c0 + 1)] = S.b_reg[1];
     };
 
     wmma_c acc[W_MT][W_NT]; // zero-initialized
 
     const int num_kb = (int) (a.K / 32);
-    fetch(0);
-    for (int kb = 0; kb < num_kb; ++kb) {
-        commit();
-        __syncthreads();
-        if (kb + 1 < num_kb) {
-            fetch(kb + 1);
-        }
-        __builtin_amdgcn_sched_barrier(0);
+    fetch(st0, 0);
+    if (num_kb > 1) { fetch(st1, 1); }
+    auto compute = [&]() {
 
-    // Load all 4 A fragments once per k16 half (24 KB LDS -> 2 WG/SIMD = 4/WGP).
+    // Load all 4 A fragments once per k16 half.
     // For narrow-M shapes (M <= 512, e.g. hc_down M=320), BM=256 only spawns 2*16 = 32 blocks
     // across 20 WGPs (only 1.6 blocks/WGP, starving wave latency hiding!), whereas BM=128 spawns
     // 3*16 = 48 blocks (2.4/WGP). So route M > 512 to 256x128 and M <= 512 to 128x128.
@@ -281,7 +303,15 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
                 }
             }
         }
-        __syncthreads();
+    };
+    for (int kb = 0; kb < num_kb; ++kb) {
+        commit(st0);
+        wmma_lds_barrier();
+        st0 = st1; // rotate: the block fetched last step becomes the next one to commit
+        if (kb + 2 < num_kb) { fetch(st1, kb + 2); }
+        __builtin_amdgcn_sched_barrier(0);
+        compute();
+        wmma_lds_barrier();
     }
 
     // Coalesced epilogue: transpose 16 tokens x 32 rows per wave (full 128-byte cache lines!).
@@ -367,7 +397,7 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
     uint4 * s_b = s_lds + A_U4;
 
     int row_tile, tok_tile;
-    dense_raster_tile(row_tile, tok_tile);
+    dense_raster_tile(row_tile, tok_tile, a.K);
     const int r_block = __builtin_amdgcn_readfirstlane(row_tile * BM_OUT);
     const int t_block = __builtin_amdgcn_readfirstlane(tok_tile * DENSE_BN);
     const int ntok    = __builtin_amdgcn_readfirstlane(min(DENSE_BN, (int) (a.N - t_block)));
@@ -476,10 +506,10 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
         for (int i = 0; i < 2; ++i) {
             s_b[b_slot[i]] = b_buf[i];
         }
-        __syncthreads();
+        wmma_lds_barrier();
         fetch_act(s * 64 + 32, b_buf);
         compute_k32();
-        __syncthreads();
+        wmma_lds_barrier();
 
         // ---- kb = 1 (K = 64*s + 32 .. 64*s + 63) ----
         if (w_active) {
@@ -491,7 +521,7 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
         for (int i = 0; i < 2; ++i) {
             s_b[b_slot[i]] = b_buf[i];
         }
-        __syncthreads();
+        wmma_lds_barrier();
         if (s + 1 < ns) {
             if (w_active) {
                 wq.load(xw, s + 1, raw_cur, raw_cur);
@@ -499,7 +529,7 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
             fetch_act((s + 1) * 64, b_buf);
         }
         compute_k32();
-        __syncthreads();
+        wmma_lds_barrier();
     }
 
     // ---- Coalesced epilogue (256-bit aligned 128-byte stores where possible) ----
@@ -565,7 +595,12 @@ static void launch_dense_impl(const dense_wmma_args & a, cudaStream_t stream) {
         // keep narrow M (e.g. hc_down M=320, M=512) on 128x128 for 2x more threadblocks.
         if (a.M >= 1024) {
             constexpr int BM = 256;
-            dense_q8_0_256x128_wmma_kernel<DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
+            // WHY: with the two-stage prefetch the kernel needs 235 VGPRs, so three blocks fit per WGP instead of two.
+            //      That is faster when the rows are short (K <= 4096: +10-15% at K=2048), but with long rows the third
+            //      block's weight and activation streams evict each other from L2/MALL (-20-25% at K >= 10240).
+            //      Reserving extra dynamic LDS (24 KB static + 20 KB > 128 KB / 3 per WGP) caps those at two blocks.
+            const size_t lds_cap = a.K > 4096 ? 20480 : 0;
+            dense_q8_0_256x128_wmma_kernel<DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, lds_cap, stream>>>(a);
             return;
         }
     }
@@ -700,7 +735,7 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
         for (int i = 0; i < 4; ++i) {
             s_act[a_slot[i]] = a_data[i];
         }
-        __syncthreads();
+        wmma_lds_barrier();
         if (s + 1 < ns) {
             wq.load(xw, s + 1, cur, nxt);
 #pragma unroll
@@ -732,7 +767,7 @@ __global__ void __launch_bounds__(256) mmid_wmma_kernel(const mmid_wmma_args a) 
                 mma(acc[j], a_hi, b_hi);
             }
         }
-        __syncthreads();
+        wmma_lds_barrier();
     };
 
     for (int s = 0; s < ns; s += 2) {
