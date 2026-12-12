@@ -199,9 +199,11 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
 #define MMF32_BM 64
 #define MMF32_BN 64
 #define MMF32_BK 16
+#define MMF32_MIN_KT 16 // minimum K-steps (of MMF32_BK) per split-K slice
 
 static __global__ void mul_mat_f32_tiled(const float * __restrict__ A, const float * __restrict__ B, float * __restrict__ D,
-        const int K, const int M, const int N, const int64_t sA, const int64_t sB, const int64_t sD) {
+        const int K, const int M, const int N, const int64_t sA, const int64_t sB, const int64_t sD,
+        const int kt_per_split, const int64_t sDz) {
     __shared__ float As[MMF32_BK][MMF32_BM + 4];
     __shared__ float Bs[MMF32_BK][MMF32_BN + 4];
 
@@ -210,20 +212,26 @@ static __global__ void mul_mat_f32_tiled(const float * __restrict__ A, const flo
     const int ty = t / 16, tx = t % 16;
     const int m0 = blockIdx.y * MMF32_BM, n0 = blockIdx.x * MMF32_BN;
 
-    const float * a = A + (int64_t) (m0 + lr) * sA + lk;
-    const float * b = B + (int64_t) (n0 + lr) * sB + lk;
+    // WHY split-K: blockIdx.z selects a slice of K, so skinny outputs (few tiles, long K: router, loop-ctrl,
+    // PLE gates) still fill the GPU. Each slice writes its own partial D; ggml_cuda_mul_mat_f32_tiled reduces them.
+    const int k_begin = blockIdx.z * kt_per_split * MMF32_BK;
+    const int k_end   = min(K, k_begin + kt_per_split * MMF32_BK);
+    D += blockIdx.z * sDz;
+
+    const float * a = A + (int64_t) (m0 + lr) * sA + lk + k_begin;
+    const float * b = B + (int64_t) (n0 + lr) * sB + lk + k_begin;
     const bool ok_a = m0 + lr < M, ok_b = n0 + lr < N;
 
     float acc[4][4] = {};
     float4 ra = ok_a ? *(const float4 *) a : make_float4(0, 0, 0, 0);
     float4 rb = ok_b ? *(const float4 *) b : make_float4(0, 0, 0, 0);
-    for (int k0 = 0; k0 < K; k0 += MMF32_BK) {
+    for (int k0 = k_begin; k0 < k_end; k0 += MMF32_BK) {
         As[lk + 0][lr] = ra.x; As[lk + 1][lr] = ra.y; As[lk + 2][lr] = ra.z; As[lk + 3][lr] = ra.w;
         Bs[lk + 0][lr] = rb.x; Bs[lk + 1][lr] = rb.y; Bs[lk + 2][lr] = rb.z; Bs[lk + 3][lr] = rb.w;
         __syncthreads();
-        if (k0 + MMF32_BK < K) {
-            ra = ok_a ? *(const float4 *) (a + k0 + MMF32_BK) : make_float4(0, 0, 0, 0);
-            rb = ok_b ? *(const float4 *) (b + k0 + MMF32_BK) : make_float4(0, 0, 0, 0);
+        if (k0 + MMF32_BK < k_end) {
+            ra = ok_a ? *(const float4 *) (a + (k0 - k_begin) + MMF32_BK) : make_float4(0, 0, 0, 0);
+            rb = ok_b ? *(const float4 *) (b + (k0 - k_begin) + MMF32_BK) : make_float4(0, 0, 0, 0);
         }
 #pragma unroll
         for (int kk = 0; kk < MMF32_BK; ++kk) {
@@ -259,8 +267,42 @@ bool ggml_cuda_should_use_mmf32_tiled(const ggml_tensor * src0, const ggml_tenso
         (uintptr_t) src0->data % 16 == 0 && (uintptr_t) src1->data % 16 == 0 && dst->nb[0] == 4 && ggml_get_src_scale(dst, 0) == nullptr;
 }
 
+// Sums the split-K partials in a fixed order (deterministic), consecutive m per thread so loads and stores coalesce.
+static __global__ void mul_mat_f32_tiled_reduce(const float * __restrict__ part, float * __restrict__ D,
+        const int M, const int N, const int splits, const int64_t sD) {
+    const int m = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = blockIdx.y;
+    if (m >= M) {
+        return;
+    }
+    float sum = 0.0f;
+    for (int z = 0; z < splits; ++z) {
+        sum += part[(int64_t) z * M * N + (int64_t) n * M + m];
+    }
+    D[(int64_t) n * sD + m] = sum;
+}
+
 void ggml_cuda_mul_mat_f32_tiled(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    const dim3 grid((src1->ne[1] + MMF32_BN - 1) / MMF32_BN, (src0->ne[1] + MMF32_BM - 1) / MMF32_BM);
-    mul_mat_f32_tiled<<<grid, 256, 0, ctx.stream()>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data,
-        (int) src0->ne[0], (int) src0->ne[1], (int) src1->ne[1], src0->nb[1] / 4, src1->nb[1] / 4, dst->nb[1] / 4);
+    const int K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
+    const int tiles_m = (M + MMF32_BM - 1) / MMF32_BM, tiles_n = (N + MMF32_BN - 1) / MMF32_BN;
+    const int kt = K / MMF32_BK;
+
+    // WHY: the router (K=2304,M=128) and loop-ctrl "down" (K=4608,M=64) GEMMs only make 8-16 workgroups on 40 CUs
+    // while each walks 144-288 K-steps serially. Split K until there are ~2 workgroups per SM, but keep at least
+    // MMF32_MIN_KT K-steps per slice so the extra partial traffic and reduce launch stay below the saving.
+    const int nsm    = ggml_cuda_info().devices[ctx.device].nsm;
+    const int splits = std::max(1, std::min(2 * nsm / (tiles_m * tiles_n), kt / MMF32_MIN_KT));
+    const int kt_per_split = (kt + splits - 1) / splits;
+    const int splits_eff   = (kt + kt_per_split - 1) / kt_per_split;
+
+    const dim3 grid(tiles_n, tiles_m, splits_eff);
+    if (splits_eff == 1) {
+        mul_mat_f32_tiled<<<grid, 256, 0, ctx.stream()>>>((const float *) src0->data, (const float *) src1->data, (float *) dst->data,
+            K, M, N, src0->nb[1] / 4, src1->nb[1] / 4, dst->nb[1] / 4, kt, 0);
+        return;
+    }
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), (size_t) splits_eff * M * N);
+    mul_mat_f32_tiled<<<grid, 256, 0, ctx.stream()>>>((const float *) src0->data, (const float *) src1->data, part.get(),
+        K, M, N, src0->nb[1] / 4, src1->nb[1] / 4, M, kt_per_split, (int64_t) M * N);
+    mul_mat_f32_tiled_reduce<<<dim3((M + 63) / 64, N), 64, 0, ctx.stream()>>>(part.get(), (float *) dst->data, M, N, splits_eff, dst->nb[1] / 4);
 }

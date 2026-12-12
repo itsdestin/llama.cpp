@@ -15150,6 +15150,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 64, 32,  80, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32, 588, {1, 1}, {1, 1})); // 14*14*3, e.g. conv_2d im2col
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 64, 32,  80, {4, 1}, {1, 1}));
+    // exact-F32 GEMMs of skinny outputs and long K (MoE router, loop-ctrl down, PLE gate): gfx1151 splits K across workgroups
+    for (int64_t n : {17, 100, 512}) {
+        for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{128, 2304}, {64, 4608}, {256, 2560}, {2304, 64}, {64, 528}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
 
 #if 0
     // test the mat-mat path for Metal
