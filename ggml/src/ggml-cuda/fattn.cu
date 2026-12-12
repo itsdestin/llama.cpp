@@ -150,10 +150,11 @@ static void launch_mask_to_sparse_indices(
     const int64_t cpt = flash_attn_mask_to_sparse_indices_cpt(ncols1);
     if (mask->ne[0] <= 256*cpt) {
         launch_mask_to_sparse_indices<aligned, 256>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
-    } else if (mask->ne[0] <= 512*cpt) {
-        launch_mask_to_sparse_indices<aligned, 512>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
     } else {
-        launch_mask_to_sparse_indices<aligned, 1024>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
+        // WHY (review): 1024 threads leave only 64 registers per thread (one block per SM/CU), which spills the tmp[ncols1][nload]
+        // mask tile for ncols1 == 8. The kernel loops over the row in nthreads*cpt chunks, so rows longer than 512*cpt just take
+        // more passes at 512 threads: same result, never spills.
+        launch_mask_to_sparse_indices<aligned, 512>(mask, indices, counts, n_queries, ncols1, n_kv_max, s31, s33, blocks_num, stream);
     }
 }
 #endif // !defined(GGML_USE_MUSA)
