@@ -121,17 +121,23 @@ static __device__ __forceinline__ void wmma_lds_barrier() {
 #endif
 }
 
-// Grouped raster over (row_tiles, tok_tiles): sweeps all row tiles within 4096-token groups so
+// Grouped raster over (row_tiles, tok_tiles): sweeps all row tiles within a group of token tiles so the group's
 // activations stay hot in L2/MALL across row tiles.
-__device__ __forceinline__ void dense_raster_tile(int & row_tile, int & tok_tile) {
-    constexpr int GROUP_TILES = 4096 / DENSE_BN; // 32 token tiles = 4096 tokens
+// WHY the group size depends on K: every row tile re-reads the group's activations (group tokens x K halves), so they
+// must fit in L2/MALL next to the streamed weights. A fixed 4096-token group did not for long rows (K = 17408 at a
+// 2048-token ubatch: 71 MB), so a large ubatch re-read them from DRAM and ran slower than a small one (Q6_K 5120x17408:
+// 10.9 TFLOPS at ubatch 2048 vs 14.3 at 512). 16 MB per group (half of gfx1151's 32 MB MALL) measured best among
+// 4, 8 and 16 MB on that chip only.
+static constexpr int64_t DENSE_RASTER_ACT_BYTES = int64_t(16) << 20;
+__device__ __forceinline__ void dense_raster_tile(int & row_tile, int & tok_tile, const int64_t K) {
+    const int group_tiles = max(1, (int) min((int64_t) (4096 / DENSE_BN), DENSE_RASTER_ACT_BYTES / (K * (int64_t) sizeof(half) * DENSE_BN)));
     const int n_row_tiles = gridDim.x;
     const int n_tok_tiles = gridDim.y;
     const int linear      = blockIdx.y * n_row_tiles + blockIdx.x;
-    const int per_group   = GROUP_TILES * n_row_tiles;
+    const int per_group   = group_tiles * n_row_tiles;
     const int group       = linear / per_group;
-    const int tok_first   = group * GROUP_TILES;
-    const int group_w     = min(GROUP_TILES, n_tok_tiles - tok_first);
+    const int tok_first   = group * group_tiles;
+    const int group_w     = min(group_tiles, n_tok_tiles - tok_first);
     const int rem         = linear - group * per_group;
     tok_tile = tok_first + (rem % group_w);
     row_tile = rem / group_w;
@@ -181,7 +187,7 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     auto swizzle = [](int row, int c) { return c ^ ((row >> 1) & 3); };
 
     int row_tile, tok_tile;
-    dense_raster_tile(row_tile, tok_tile);
+    dense_raster_tile(row_tile, tok_tile, a.K);
     const int r_block = __builtin_amdgcn_readfirstlane(row_tile * BM);
     const int t_block = __builtin_amdgcn_readfirstlane(tok_tile * BN);
     const int ntok    = __builtin_amdgcn_readfirstlane(min(BN, (int) (a.N - t_block)));
@@ -385,7 +391,7 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
     uint4 * s_b = s_lds + A_U4;
 
     int row_tile, tok_tile;
-    dense_raster_tile(row_tile, tok_tile);
+    dense_raster_tile(row_tile, tok_tile, a.K);
     const int r_block = __builtin_amdgcn_readfirstlane(row_tile * BM_OUT);
     const int t_block = __builtin_amdgcn_readfirstlane(tok_tile * DENSE_BN);
     const int ntok    = __builtin_amdgcn_readfirstlane(min(DENSE_BN, (int) (a.N - t_block)));
