@@ -11369,12 +11369,13 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
     const bool mask_row;    // query 0 of each stream sees no key
     const bool causal;      // prefix of 0 per query, -inf after, distance bins
     const int64_t n_kv_max; // sparse hint
+    const int64_t n_swa;    // > 0: the nb queries are the tail of a prompt of kv tokens (causal) and see only the last n_swa keys
 
     std::vector<int32_t> rows;
     std::vector<int64_t> visible;
 
     std::string vars() override {
-        return VARS_TO_STR14(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max);
+        return VARS_TO_STR15(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row, causal, n_kv_max, n_swa);
     }
 
     double max_nmse_err() override {
@@ -11383,9 +11384,9 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
 
     test_flash_attn_ext_bias_indexed(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
                                      int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
-                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0)
+                                     float logit_softcap = 0.0f, bool mask_row = false, bool causal = false, int64_t n_kv_max = 0, int64_t n_swa = 0)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
-          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal), n_kv_max(n_kv_max) {}
+          logit_softcap(logit_softcap), mask_row(mask_row), causal(causal || n_swa > 0), n_kv_max(n_kv_max), n_swa(n_swa) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
@@ -11418,6 +11419,12 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
             ggml_flash_attn_ext_set_sinks(out, s);
         }
         ggml_flash_attn_ext_set_bias(out, bias, bias_idxs);
+        if (n_swa > 0 && n_stream == 1 && !kv_rows) {
+            // the model passes the cell and query positions so that the kernel computes the bin itself (the path Inkling 2 runs)
+            ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv + nb);
+            ggml_set_name(pos, "pos");
+            ggml_flash_attn_ext_set_bias_pos(out, pos);
+        }
         ggml_flash_attn_ext_set_n_kv_max(out, n_kv_max);
         ggml_prec_set_acc(out, GGML_PREC_F32);
         ggml_set_name(out, "out");
@@ -11447,7 +11454,7 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
         if (causal) {
             for (int64_t s = 0; s < n_stream; ++s) {
                 for (int64_t j = 0; j < nb; ++j) {
-                    visible[s*nb + j] = kv/2 + (j + 1)*(kv/2)/nb - 37*s;
+                    visible[s*nb + j] = n_swa > 0 ? kv - nb + j + 1 : kv/2 + (j + 1)*(kv/2)/nb - 37*s;
                 }
             }
         }
@@ -11465,7 +11472,7 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
                         for (int64_t i = 0; i < kv; ++i) {
                             const bool masked = (kv_rows && rows[s*kv + i] < 0) || (mask_row && j == 0);
                             if (causal) {
-                                f[(s*nb + j)*kv + i] = masked || i >= visible[s*nb + j] ? -INFINITY : 0.0f;
+                                f[(s*nb + j)*kv + i] = masked || i >= visible[s*nb + j] || (n_swa > 0 && i < visible[s*nb + j] - n_swa) ? -INFINITY : 0.0f;
                                 continue;
                             }
                             const bool drop = (i + 3*j + 5*s) % 11 == 0;
@@ -11491,6 +11498,15 @@ struct test_flash_attn_ext_bias_indexed : public test_case {
                     }
                 }
                 ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "pos") == 0) {
+                std::vector<int32_t> pos(kv + nb);
+                for (int64_t i = 0; i < kv; ++i) {
+                    pos[i] = i;
+                }
+                for (int64_t j = 0; j < nb; ++j) {
+                    pos[kv + j] = visible[j] - 1;
+                }
+                ggml_backend_tensor_set(t, pos.data(), 0, pos.size()*sizeof(int32_t));
             } else if (strcmp(t->name, "bias") == 0) {
                 init_tensor_uniform(t, -4.0f, 4.0f);
             } else if (strcmp(t->name, "s") == 0) {
@@ -16396,6 +16412,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, 1100, 256, 2, 33, false, true, GGML_TYPE_F16, 0.0f, false, true));
+    // sliding window over the tail of a prompt (Inkling 2 SWA layers): whole K/V blocks before the window and after the causal edge are masked
+    for (int64_t nb : {64, 512}) {
+        for (int64_t n_stream : {1, 2}) {
+            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 2048, nb, n_stream, 1024, false, false, GGML_TYPE_F16, 0.0f, false, false, 0, 1024));
+        }
+    }
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 2, 3, 1100,   7, 2, 33, false, true, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(72, 2, 3, 545, 65, 1, 17, false, true, GGML_TYPE_F16, 10.0f, true));
 
@@ -17436,6 +17458,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_flash_attn_ext(s.hs, s.hs, s.nh_kv, {s.gqa, 1}, kv_nb[0], kv_nb[1], true, false, 0, 0,
                     GGML_PREC_F32, GGML_TYPE_F16));
             }
+        }
+        // Inkling 2 Mini sliding-window layers (window 1024, relative bias): the last ubatch of a 2048-token prompt at ub512 and ub1024, and a cache of window + 2 ubatches
+        for (auto kv_nb : {std::array<int64_t, 2>{2048, 512}, std::array<int64_t, 2>{2048, 1024}, std::array<int64_t, 2>{3072, 1024}}) {
+            // the same shape without the bias and window, to see what they cost
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv_nb[0], kv_nb[1], true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_flash_attn_ext_bias_indexed(128, 8, 3, kv_nb[0], kv_nb[1], 1, 1024, false, false, GGML_TYPE_F16, 0.0f, false, false, 0, 1024));
         }
     }
 
