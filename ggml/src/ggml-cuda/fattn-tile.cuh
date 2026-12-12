@@ -323,7 +323,7 @@ static constexpr __host__ __device__ uint32_t ggml_cuda_fattn_tile_get_config_am
 
 static __host__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const int DV, const int ncols, const int cc) {
     if (GGML_CUDA_CC_IS_AMD(cc)) {
-        if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+        if (GGML_CUDA_CC_IS_GFX1151(cc)) {
             return ggml_cuda_fattn_tile_get_config_amd_rdna3_5(DKQ, DV, ncols);
         }
         if (GGML_CUDA_CC_IS_RDNA(cc)) {
@@ -339,7 +339,7 @@ static __host__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const in
 
 static constexpr __device__ uint32_t ggml_cuda_fattn_tile_get_config(const int DKQ, const int DV, const int ncols) {
 #ifdef GGML_USE_HIP
-#ifdef RDNA3_5
+#ifdef GFX1151
     return ggml_cuda_fattn_tile_get_config_amd_rdna3_5(DKQ, DV, ncols);
 #elif defined(RDNA)
     return ggml_cuda_fattn_tile_get_config_amd_rdna(DKQ, DV, ncols);
@@ -446,7 +446,7 @@ static inline void ggml_cuda_fattn_tile_need_f16(const int cc, const ggml_tensor
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     // WHY (YouCoded): raw q8_0 readers are only enabled on RDNA3.5, the one chip they were measured on; everything else converts to f16 as stock does.
-    const bool fast_fp16 = fast_fp16_available(cc) && GGML_CUDA_CC_IS_RDNA3_5(cc);
+    const bool fast_fp16 = fast_fp16_available(cc) && GGML_CUDA_CC_IS_GFX1151(cc);
     need_f16_K = !(fast_fp16 && ggml_cuda_fattn_kv_native_q8_0(K, V, dst));
     need_f16_V = !(fast_fp16 && ggml_cuda_fattn_kv_native_v_q8_0(K, V, dst));
 }

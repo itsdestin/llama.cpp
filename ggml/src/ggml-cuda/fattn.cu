@@ -208,7 +208,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
     // The cost of the sparse kernel grows with the number of gathered rows nq*n_kv_max, the break even depends on the fraction
     // of selected positions n_kv_max/n_kv.
     const int64_t n_gather = Q->ne[1]*int64_t(n_kv_max);
-    if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+    if (GGML_CUDA_CC_IS_GFX1151(cc)) {
         if (2*int64_t(n_kv_max) > n_kv) {
             return false;
         }
@@ -290,7 +290,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc) || 
         // WHY: RDNA3/3.5 WMMA (gfx1151) had no sparse path; WMMA builds compile no code for ncols1*ncols2 < 16, so the (256, 8, 8) variant is the one
-        (GGML_CUDA_CC_IS_RDNA3_5(cc) && ncols1*ncols2 >= 16)) && // WHY: YouCoded gates the WMMA sparse tile to RDNA3.5, the only WMMA chip it was measured on
+        (GGML_CUDA_CC_IS_GFX1151(cc) && ncols1*ncols2 >= 16)) && // WHY: YouCoded gates the WMMA sparse tile to RDNA3.5, the only WMMA chip it was measured on
         dst->src[5] == nullptr && !ggml_flash_attn_ext_has_bias(dst) &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
@@ -301,7 +301,7 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
 // WMMA has only the 8x8 sparse tile, so small batches are padded into it. Measured on gfx1151 (test-backend-ops perf): padding 1 query
 // is slower than the dense kernel at every depth; 2-8 queries (MTP verify) win from ~32k cells (16x the selection) upward.
 static bool ggml_cuda_wmma_sparse_8x8(const int cc, const ggml_tensor * dst) {
-    return GGML_CUDA_CC_IS_RDNA3_5(cc) && dst->src[0]->ne[1] >= 2 &&
+    return GGML_CUDA_CC_IS_GFX1151(cc) && dst->src[0]->ne[1] >= 2 &&
         (dst->src[0]->ne[1] > 8 || dst->src[1]->ne[1] >= 16LL*ggml_get_op_params_i32(dst, 4)) &&
         ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 8, 8);
 }
@@ -841,14 +841,14 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         // WHY: the tile kernel limits a biased block to 8 queries and reads K/V once per Q head. The WMMA kernel shares
         // K/V across the GQA group (ncols2) and uses wide tiles: same threshold as without a bias, see below.
         // WHY: YouCoded: RDNA3.5 only (other WMMA chips keep the stock tile/vec routing for the indexed bias)
-        if (GGML_CUDA_CC_IS_RDNA3_5(cc) && !kv_rows && logit_softcap == 0.0f && max_bias == 0.0f && mask->ne[2] == 1) {
+        if (GGML_CUDA_CC_IS_GFX1151(cc) && !kv_rows && logit_softcap == 0.0f && max_bias == 0.0f && mask->ne[2] == 1) {
             const int ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
             // WHY (r6-ink-dec): the vec and tile kernels read K/V once per Q head, the WMMA kernel once per GQA group, but the WMMA
             // kernel pays ~20 us of fixed latency per call and 16 padded columns, so for 1-2 query decode and short verify it lost to
             // them at every depth measured on gfx1151 (Inkling shapes, kv 256 / 1536 / 16640: ~19 -> 8 / ~43 -> 25-28 / ~510 -> 400-480 us
             // for 1 query, 39 -> 29 us for 2; in the decode graph 3.2 -> 1.5 ms per token at 16k depth). The WMMA kernel takes over once the queries fill more than 8 columns.
             // Other AMD WMMA GPUs (RDNA3, RDNA4) were not measured, so they keep the old rule (WMMA for a GQA group of >= 4).
-            if (Q->ne[1]*ncols2 > 8 || (ncols2 >= 4 && !GGML_CUDA_CC_IS_RDNA3_5(cc))) {
+            if (Q->ne[1]*ncols2 > 8 || (ncols2 >= 4 && !GGML_CUDA_CC_IS_GFX1151(cc))) {
                 return BEST_FATTN_KERNEL_MMA_F16;
             }
         }
@@ -876,7 +876,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // without a bias only the MMA and vec kernels read K/V through kv_rows
     if (kv_rows) {
         const bool nvidia_ok = GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc);
-        const bool rdna_ok   = GGML_CUDA_CC_IS_RDNA3_5(cc) && Q->ne[0] <= 256; // WHY: kv_rows on WMMA only for RDNA3.5 (YouCoded gating)
+        const bool rdna_ok   = GGML_CUDA_CC_IS_GFX1151(cc) && Q->ne[0] <= 256; // WHY: kv_rows on WMMA only for RDNA3.5 (YouCoded gating)
         if (!((nvidia_ok || rdna_ok) && mask)) {
             return BEST_FATTN_KERNEL_NONE;
         }
@@ -961,7 +961,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     const bool quantized_kv = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
     const bool fast_convert = ggml_is_contiguously_allocated(K) && ggml_is_contiguously_allocated(V) &&
         (!GGML_CUDA_CC_IS_RDNA(cc) || n_kv >= 8192);
-    if (GGML_CUDA_CC_IS_RDNA3_5(cc) && gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || Q->ne[1] > 2 || (gqa_ratio >= 12 && fast_convert)) &&
+    if (GGML_CUDA_CC_IS_GFX1151(cc) && gqa_opt_applies && gqa_ratio % 2 == 0 && (!quantized_kv || Q->ne[1] > 2 || (gqa_ratio >= 12 && fast_convert)) &&
             ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, Q->ne[0], V->ne[0])) {
         return BEST_FATTN_KERNEL_TILE;
     }
@@ -1017,7 +1017,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             const bool native_q8_0   = fast_fp16 && ggml_cuda_fattn_kv_native_q8_0(K, V, dst);
             const bool native_v_q8_0 = fast_fp16 && ggml_cuda_fattn_kv_native_v_q8_0(K, V, dst);
             // WHY (review F4.2): the native-q8_0 tile for 1-2 queries was only run on RDNA3.5; other archs keep the VEC kernel
-            if (!((native_q8_0 || native_v_q8_0) && gqa_opt_applies && GGML_CUDA_CC_IS_RDNA3_5(cc))) {
+            if (!((native_q8_0 || native_v_q8_0) && gqa_opt_applies && GGML_CUDA_CC_IS_GFX1151(cc))) {
                 if (Q->ne[1] <= 2) {
                     return BEST_FATTN_KERNEL_VEC;
                 }

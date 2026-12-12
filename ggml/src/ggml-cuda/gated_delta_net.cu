@@ -762,7 +762,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
         // WHY RDNA3.5 only: the token-serial prefill kernel was written and validated on gfx1151 alone. Every other GPU keeps the
         // generic kernel below (same maths), so NVIDIA, RDNA2/3/4 and the rest are not exposed to a path nobody measured there.
-        if (GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc) && !src_pend && rep.pack != nullptr && sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0 && sv1 % 4 == 0 && sv2 % 4 == 0 &&
+        if (GGML_CUDA_CC_IS_GFX1151(ggml_cuda_info().devices[ctx.device].cc) && !src_pend && rep.pack != nullptr && sq1 % 4 == 0 && sq2 % 4 == 0 && sq3 % 4 == 0 && sv1 % 4 == 0 && sv2 % 4 == 0 &&
                 sv3 % 4 == 0 && (uintptr_t) q_d % 16 == 0 && (uintptr_t) k_d % 16 == 0 && (uintptr_t) v_d % 16 == 0 &&
                 (uintptr_t) s_d % 16 == 0 && (uintptr_t) state_d % 16 == 0) {
             // WHY 4 waves x 2 rows per lane: measured (quiet machine, 3 passes pp2048 ub512) 186 ms, vs 222 ms for 1 row per lane

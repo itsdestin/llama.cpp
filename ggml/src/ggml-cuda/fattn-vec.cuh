@@ -299,8 +299,8 @@ static __global__ void flash_attn_ext_vec(
         // for that row ahead of the K loads and apply softcap, mask and max after the dot products, so there are no branches or
         // mask loads between the K loads. Quantized/f8 K keep the per-row code. rdna35-max: not for the indexed-bias path, which
         // builds its own scores below.
-        // review F4.1: gfx1150-1152 only (never measured on other GPUs)
-#if defined(RDNA3_5)
+        // review F4.1: gfx1151 only (never measured on other GPUs)
+#if defined(GFX1151)
         constexpr bool kq_restructure = !bias_indexed && (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16);
 #else
         constexpr bool kq_restructure = false;

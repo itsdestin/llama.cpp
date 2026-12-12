@@ -1717,7 +1717,7 @@ void launch_fattn(
         const int64_t min_kv_per_split   = 256;
         const int64_t max_streams_per_sm = 3;
         const int64_t min_blocks_per_sm  = 2;
-        if (GGML_CUDA_CC_IS_RDNA3_5(cc) && nsm >= 8 && Q->ne[1] == 1 && n_kv >= 2*min_kv_per_split) {
+        if (GGML_CUDA_CC_IS_GFX1151(cc) && nsm >= 8 && Q->ne[1] == 1 && n_kv >= 2*min_kv_per_split) {
             const int64_t kv_streams = (int64_t) ntiles_x*K->ne[2]*Q->ne[3];
             const int64_t max_splits = std::min(n_kv/min_kv_per_split, (max_streams_per_sm*nsm + kv_streams - 1)/kv_streams);
             const int64_t min_splits = (min_blocks_per_sm*nsm + ntiles_dst - 1)/ntiles_dst;

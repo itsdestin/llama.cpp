@@ -92,6 +92,11 @@
 #define GGML_CUDA_CC_IS_RDNA3_0(cc) (cc >= GGML_CUDA_CC_RDNA3 && cc < GGML_CUDA_CC_RDNA3_5)
 #define GGML_CUDA_CC_IS_RDNA3_5(cc) (cc >= GGML_CUDA_CC_RDNA3_5 && cc < GGML_CUDA_CC_RDNA4_M)
 #define GGML_CUDA_CC_IS_RDNA3(cc)   (GGML_CUDA_CC_IS_RDNA3_0(cc) || GGML_CUDA_CC_IS_RDNA3_5(cc))
+// WHY (YouCoded): the RDNA3.5 fast paths we added (WMMA prefill GEMMs, serial GDN, sparse/q8_0 flash attention, ...) were
+// only measured on Strix Halo (gfx1151). gfx1150/1152/1153 have a smaller register file, so those kernels would run at lower
+// occupancy there; they keep the stock paths. HIP ids are OFFSET_AMD + hex(gfx name), so gfx1151 is exactly OFFSET_AMD + 0x1151.
+#define GGML_CUDA_CC_GFX1151        (GGML_CUDA_CC_OFFSET_AMD + 0x1151)
+#define GGML_CUDA_CC_IS_GFX1151(cc) ((cc) == GGML_CUDA_CC_GFX1151)
 #define GGML_CUDA_CC_IS_RDNA4_M(cc) (cc >= GGML_CUDA_CC_RDNA4_M && cc < GGML_CUDA_CC_RDNA4)
 #define GGML_CUDA_CC_IS_RDNA4(cc)   (cc >= GGML_CUDA_CC_RDNA4)
 #define GGML_CUDA_CC_IS_GCN_APU(cc) ((cc) == GGML_CUDA_CC_GFX909 || (cc) == GGML_CUDA_CC_GFX90C)

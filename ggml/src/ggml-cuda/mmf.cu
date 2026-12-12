@@ -253,7 +253,7 @@ static __global__ void mul_mat_f32_tiled(const float * __restrict__ A, const flo
 }
 
 bool ggml_cuda_should_use_mmf32_tiled(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc) {
-    return GGML_CUDA_CC_IS_RDNA3_5(cc) && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    return GGML_CUDA_CC_IS_GFX1151(cc) && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         src1->ne[1] > 16 && src0->ne[1] >= MMF32_BM && src0->ne[0] % MMF32_BK == 0 && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         src0->nb[0] == 4 && src1->nb[0] == 4 && src0->nb[1] % 16 == 0 && src1->nb[1] % 16 == 0 &&
         (uintptr_t) src0->data % 16 == 0 && (uintptr_t) src1->data % 16 == 0 && dst->nb[0] == 4 && ggml_get_src_scale(dst, 0) == nullptr;

@@ -832,7 +832,7 @@ bool ggml_cuda_mul_mat_id_wmma(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+    if (!GGML_CUDA_CC_IS_GFX1151(cc)) {
         return false;
     }
     static const int disabled = [] { const char * s = getenv("GGML_CUDA_MMID_WMMA"); return s && atoi(s) == 0 ? 1 : 0; }();
@@ -921,7 +921,7 @@ bool ggml_cuda_mul_mat_wmma(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
-    if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+    if (!GGML_CUDA_CC_IS_GFX1151(cc)) {
         return false;
     }
     static const int disabled = [] { const char * s = getenv("GGML_CUDA_DENSE_WMMA"); return s && atoi(s) == 0 ? 1 : 0; }();
@@ -1008,7 +1008,7 @@ bool ggml_cuda_mul_mat_wmma(
 bool ggml_cuda_wmma_glu_fusion_matches(
         const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, int device) {
     const int cc = ggml_cuda_info().devices[device].cc;
-    if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+    if (!GGML_CUDA_CC_IS_GFX1151(cc)) {
         return false;
     }
     const ggml_tensor * x_up = up->src[0];

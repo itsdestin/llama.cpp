@@ -231,6 +231,11 @@ typedef uint64_t ggml_cuda_thread_mask_t;
 #define RDNA3_5
 #endif // defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
 
+// WHY (YouCoded): device-side twin of GGML_CUDA_CC_IS_GFX1151, so compiled kernel config always matches the host dispatch.
+#if defined(__gfx1151__)
+#define GFX1151
+#endif // defined(__gfx1151__)
+
 #if defined(RDNA3) && !defined(RDNA3_5)
 #define RDNA3_0
 #endif // defined(RDNA3) && !defined(RDNA3_5)

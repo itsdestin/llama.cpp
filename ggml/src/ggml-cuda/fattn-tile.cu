@@ -67,7 +67,7 @@ void ggml_cuda_flash_attn_ext_tile(ggml_backend_cuda_context & ctx, ggml_tensor 
     // The raw readers produce half2, so pre-Volta NVIDIA (fp32 accumulation) keeps the f16 scratch path.
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     // WHY (YouCoded): same RDNA3.5-only rule as ggml_cuda_fattn_tile_need_f16(), the two decisions must agree.
-    const bool fast_fp16 = fast_fp16_available(cc) && GGML_CUDA_CC_IS_RDNA3_5(cc);
+    const bool fast_fp16 = fast_fp16_available(cc) && GGML_CUDA_CC_IS_GFX1151(cc);
 
     if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
         if (fast_fp16 && ggml_cuda_fattn_kv_native_q8_0(K, V, dst)) {
