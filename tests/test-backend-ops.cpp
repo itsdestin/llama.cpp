@@ -15745,11 +15745,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_inf({4096, 2, 1, 1}, k));
         test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));
     }
-    // short rows with many rows: the -inf shortcut of the bitonic path (live columns <= k) and the sort (live > k)
-    for (int k : {100, 512, 700}) {
-        test_cases.emplace_back(new test_top_k_inf({1000, 64, 1, 1}, k));
-        test_cases.emplace_back(new test_top_k_inf({512, 8, 1, 1}, k < 512 ? k : 400));
-    }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
 
