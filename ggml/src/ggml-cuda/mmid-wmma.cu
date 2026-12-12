@@ -8,7 +8,7 @@
 //
 // Two clean, unified kernels sharing the verified weight decoders in mmid-wmma-decode.cuh:
 //  1) Dense 2D-blocked WMMA (dense_wmma_kernel):
-//     - 256x128 (WM=4, WN=2, 4x4=16 WMMAs/wave/k16) for M >= 256 (or paired gate+up+GLU with BM_OUT=128)
+//     - 256x128 (WM=4, WN=2, 4x4=16 WMMAs/wave/k16) for M >= 256 (or Q8_0 paired gate+up+GLU, 128 output rows, M >= 1024)
 //     - 128x128 (WM=4, WN=2, 2x4=8  WMMAs/wave/k16) for narrower M (or paired gate+up+GLU with BM_OUT=64)
 //     - Swizzled LDS for decoded A fragments (weights) and B fragments (activations), K_STAGE = 32
 //       (24 KB LDS for 256x128 -> 2 workgroups/SIMD = 4/WGP), plus double-buffered register prefetch.
@@ -157,7 +157,10 @@ __device__ __forceinline__ uint4 load_f32x8_as_f16(const float * p) {
 // Only 9 VGPRs live per thread (two uint4 codes + one uint32 d) instead of 18+ for K64,
 // so 256x128 (WM=4, WN=2, 16 accumulators = 128 VGPRs) fits cleanly inside 256 VGPRs with ZERO spills!
 // Uses Gufo's exact XOR-swizzled [BM][4] / [BN][4] uint4 LDS layout (24,576 B) and BK=1.
-template <bool DIRECT_F32>
+// PAIRED (fused FFN gate+up+GLU): the 256 weight rows of the tile are 128 gate rows followed by the same 128 output rows of
+// the up matrix, so each wave holds two gate and two up accumulator tiles for the same outputs and the GLU is applied in
+// registers before the store. Same LDS traffic per WMMA as the plain kernel (4 weight + 4 token fragments per 16 WMMAs).
+template <bool PAIRED, bool DIRECT_F32>
 __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dense_wmma_args a) {
 #if defined(AMD_WMMA_AVAILABLE)
     constexpr int BM = 256;
@@ -182,7 +185,8 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
 
     int row_tile, tok_tile;
     dense_raster_tile(row_tile, tok_tile);
-    const int r_block = __builtin_amdgcn_readfirstlane(row_tile * BM);
+    constexpr int BM_OUT = PAIRED ? BM / 2 : BM; // output rows per block
+    const int r_block = __builtin_amdgcn_readfirstlane(row_tile * BM_OUT);
     const int t_block = __builtin_amdgcn_readfirstlane(tok_tile * BN);
     const int ntok    = __builtin_amdgcn_readfirstlane(min(BN, (int) (a.N - t_block)));
     if (ntok <= 0) {
@@ -195,10 +199,10 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     const int wave_row = wave / WN; // 0..3
     const int wave_tok = wave % WN; // 0..1
 
-    // Each thread loads 1 weight row (256 rows total = 256 threads).
-    const int  w_row  = r_block + tid;
+    // Each thread loads 1 weight row (256 rows total = 256 threads); paired: threads 0..127 the gate rows, 128..255 the up rows.
+    const int  w_row  = r_block + (PAIRED ? (tid & (BM_OUT - 1)) : tid);
     const bool w_live = w_row < (int) a.M;
-    const char * w_ptr = a.x + (size_t) (w_live ? w_row : (int) a.M - 1) * a.nb01;
+    const char * w_ptr = ((PAIRED && tid < BM_OUT) ? a.x_gate : a.x) + (size_t) (w_live ? w_row : (int) a.M - 1) * a.nb01;
 
     // 128 tokens x 4 uint4 chunks = 512 chunks -> 2 chunks per thread.
     const int b_tok = tid >> 1;          // 0..127
@@ -282,7 +286,8 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
 #pragma unroll
             for (int i = 0; i < W_MT; ++i) {
                 wmma_load_chunks(af[i], [&](int r, int c) {
-                    const int row = (wave_row * W_MT + i) * 16 + r;
+                    // paired: tiles 0,1 are this wave's gate rows, tiles 2,3 the up rows of the same outputs
+                    const int row = (PAIRED ? (i >> 1) * BM_OUT + (wave_row * 2 + (i & 1)) * 16 : (wave_row * W_MT + i) * 16) + r;
                     return &s_a[row][swizzle(row, kh * 2 + c)];
                 });
             }
@@ -302,6 +307,20 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
         wmma_lds_barrier();
     }
 
+    // Paired: fold gate (tiles 0,1) and up (tiles 2,3) into the GLU result, which then takes tiles 0,1 below.
+    if constexpr (PAIRED) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int j = 0; j < W_NT; ++j) {
+#pragma unroll
+                for (int l = 0; l < wmma_c::ne; ++l) {
+                    acc[i][j].x[l] = ggml_cuda_op_glu_single(a.glu_op, acc[i][j].x[l], acc[i + 2][j].x[l], a.glu_limit);
+                }
+            }
+        }
+    }
+
     // Coalesced epilogue: transpose 16 tokens x 32 rows per wave (full 128-byte cache lines!).
     float * tile_scratch = reinterpret_cast<float *>(s_lds) + wave * (16 * EPI_STRIDE);
     const bool vec_ok = (a.M & 3) == 0 && (a.stride_dst & 3) == 0 && (((uintptr_t) a.dst) & 15) == 0;
@@ -309,8 +328,8 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
     const int row_l = (lane & 1) * 16;   // 0 or 16
 
 #pragma unroll
-    for (int i = 0; i < W_MT; i += 2) {
-        const int r0 = r_block + (wave_row * W_MT + i) * 16;
+    for (int i = 0; i < (PAIRED ? 2 : W_MT); i += 2) {
+        const int r0 = r_block + (wave_row * (PAIRED ? 2 : W_MT) + i) * 16;
 #pragma unroll
         for (int j = 0; j < W_NT; ++j) {
             const int t0 = t_block + (wave_tok * W_NT + j) * 16;
@@ -578,12 +597,12 @@ __global__ void __launch_bounds__(256) dense_wmma_kernel(const dense_wmma_args a
 template <int TYPE, bool PAIRED, bool DIRECT_F32>
 static void launch_dense_impl(const dense_wmma_args & a, cudaStream_t stream) {
     const int n_tok_tiles = (int) ((a.N + DENSE_BN - 1) / DENSE_BN);
-    if constexpr (!PAIRED && TYPE == MMID_Q8_0) {
+    if constexpr (TYPE == MMID_Q8_0) {
         // Use 256x128 when M >= 1024 (enough row tiles to saturate all 20 WGPs / 40 CUs);
         // keep narrow M (e.g. hc_down M=320, M=512) on 128x128 for 2x more threadblocks.
         if (a.M >= 1024) {
-            constexpr int BM = 256;
-            dense_q8_0_256x128_wmma_kernel<DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
+            constexpr int BM = PAIRED ? 128 : 256; // output rows per block
+            dense_q8_0_256x128_wmma_kernel<PAIRED, DIRECT_F32><<<dim3((a.M + BM - 1) / BM, n_tok_tiles), 256, 0, stream>>>(a);
             return;
         }
     }
@@ -977,7 +996,9 @@ bool ggml_cuda_mul_mat_wmma(
 
     cudaStream_t stream = ctx.stream();
     const bool paired = gate != nullptr;
-    const int bm_out  = paired ? 64 : ((type == MMID_Q8_0 && ne01 >= 1024) ? 256 : 128);
+    // WHY paired Q8_0 uses 128 output rows (256 physical): each wave then issues 8 LDS fragment loads per 16 WMMAs instead of
+    //     6 per 8 with 64 rows; per-WMMA LDS traffic is what limits these kernels (rig: +5-12%).
+    const int bm_out  = type == MMID_Q8_0 && ne01 >= 1024 ? (paired ? 128 : 256) : (paired ? 64 : 128);
     const int n_row_tiles = (int) ((ne01 + bm_out - 1) / bm_out);
 
     // WHY direct_f32: for hc_down (M=320, K=8192 -> 3 tiles of 128), reading F32 directly inside
