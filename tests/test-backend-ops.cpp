@@ -17276,6 +17276,41 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 64, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
 
+    // WHY: prompt-processing (prefill) shapes of current models at a 2048-token batch, so matmul
+    // kernel changes can be timed on the shapes that dominate real prompt reading.
+    {
+        struct mm_shape { ggml_type t; int64_t m, k; };
+        const mm_shape dense[] = {
+            {GGML_TYPE_Q8_0, 12288, 2048}, {GGML_TYPE_Q8_0, 2048, 4096}, {GGML_TYPE_Q8_0, 8192, 256}, {GGML_TYPE_Q8_0, 320, 8192}, // Qwen4-35B-A3B
+            {GGML_TYPE_Q8_0, 10240, 2560}, {GGML_TYPE_Q8_0, 2560, 10240},  // Gemma 4 E4B
+            {GGML_TYPE_Q8_0, 12800, 4096}, {GGML_TYPE_Q8_0, 4096, 12800},  // Granite 4.1 8B
+            {GGML_TYPE_Q4_K, 17408, 5120}, {GGML_TYPE_Q6_K, 5120, 17408},  // Qwen 27B Q4_K_XL
+        };
+        for (const mm_shape & s : dense) {
+            test_cases.emplace_back(new test_mul_mat(s.t, GGML_TYPE_F32, s.m, 2048, s.k, {1, 1}, {1, 1}));
+        }
+        for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_NVFP4}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 512, 2048, 2048));        // Qwen4 expert up
+            test_cases.emplace_back(new test_mul_mat_id_fusion(t, GGML_TYPE_F32, 256, 8, false, 512, 2048, 2048, 1)); // gate+up+GLU
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, 2048, 2048, 512));        // expert down
+        }
+        // attention at prompt batches: {head size, KV heads, GQA ratio}; a fresh 2048-token prompt and 512 tokens at 16k depth
+        struct fa_shape { int64_t hs, nh_kv, gqa; };
+        const fa_shape fas[] = {
+            {128, 8, 4},  // Granite 4.1 8B
+            {128, 8, 3},  // Inkling 2 Mini
+            {256, 4, 4},  // Qwen3.5 9B
+            {256, 2, 4},  // Gemma 4 E4B (sliding layers)
+            {512, 2, 4},  // Gemma 4 E4B (global layers)
+        };
+        for (const fa_shape & s : fas) {
+            for (auto kv_nb : {std::array<int64_t, 2>{2048, 2048}, std::array<int64_t, 2>{16384, 512}}) {
+                test_cases.emplace_back(new test_flash_attn_ext(s.hs, s.hs, s.nh_kv, {s.gqa, 1}, kv_nb[0], kv_nb[1], true, false, 0, 0,
+                    GGML_PREC_F32, GGML_TYPE_F16));
+            }
+        }
+    }
+
     // qwen3-30b-a3b
     for (int bs : {1, 4, 8, 32, 64, 128, 256, 512}) {
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4}) {
