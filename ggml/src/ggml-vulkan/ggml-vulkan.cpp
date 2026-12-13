@@ -4452,6 +4452,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_count_experts, "count_experts", count_experts_len, count_experts_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
     }
 
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    if (device->integer_dot_product && device->integer_dot_signed) {
+        // WHY: tile/threads are specialization constants so they can be tuned without rebuilding the shader.
+        const uint32_t rows_wg = 128;
+        // DEV KNOBS (to be replaced by measured constants): tile columns, and the avg rows/expert limit
+        if (const char * e = getenv("GGML_VK_MMID_ROWS_NC")) { device->mmid_rows_tile = (uint32_t)atoi(e); }
+        if (const char * e = getenv("GGML_VK_MMID_ROWS_RPE")) { device->mmid_rows_max_rpe = (uint32_t)atoi(e); }
+        const uint32_t rows_nc = device->mmid_rows_tile;
+        const std::vector<uint32_t> spec = { rows_wg, rows_nc };
+        const uint32_t mmid_rows_bindings = 5;
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q4_K], "mul_mat_id_rows_q4_k_q8_1", mul_mat_id_rows_q4_k_q8_1_len, mul_mat_id_rows_q4_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), {rows_wg, rows_nc, 1}, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q5_K], "mul_mat_id_rows_q5_k_q8_1", mul_mat_id_rows_q5_k_q8_1_len, mul_mat_id_rows_q5_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), {rows_wg, rows_nc, 1}, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q6_K], "mul_mat_id_rows_q6_k_q8_1", mul_mat_id_rows_q6_k_q8_1_len, mul_mat_id_rows_q6_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), {rows_wg, rows_nc, 1}, spec, 1, true);
+    }
+#endif
+
     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it
     // needs at least 16 lanes, pinned to a known size.
     if (device->subgroup_basic && device->subgroup_shuffle && device->subgroup_require_full_support && device->subgroup_size >= 16) {
@@ -8946,6 +8962,14 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+
+    // Few rows per expert (many small experts, short batch): tiled matmuls are mostly padding there, so use the
+    // row-per-lane kernel instead. Average rows per expert is known from the shapes alone.
+    if (quantize_y && !qx_needs_dequant && ctx->device->pipeline_mmid_rows[src0->type] &&
+        ctx->device->mmid_rows_max_rpe > 0 && ne10 % 256 == 0 &&
+        (nei0 * nei1) <= (uint64_t)ctx->device->mmid_rows_max_rpe * n_as) {
+        pipeline = ctx->device->pipeline_mmid_rows[src0->type];
+    }
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);

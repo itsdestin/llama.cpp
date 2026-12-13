@@ -1,0 +1,322 @@
+#version 450
+
+// MUL_MAT_ID for the few-rows-per-expert regime (many small experts, short batches).
+//
+// WHY: with e.g. 256 experts x top-8 and a 512-token batch every expert sees ~16 rows. The tiled
+// matmul (mul_mmq_cm1) then pays a fixed per-iteration cost to stage a 64-row weight tile through
+// shared memory and barrier twice per step, for a tile that is mostly padding. Here every lane owns
+// one weight row and streams that row's quantized blocks straight from memory into registers (no
+// shared-memory staging of weights, no per-step barriers). Only the tile's activation rows (q8_1,
+// at most NC of them) live in shared memory; they are read as workgroup-wide broadcasts. The
+// accumulation is the same int8 dot-product arithmetic as the mmq path.
+//
+// The expert tile list built by count_experts is reused unchanged (row tile size = NC).
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+
+#include "types.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// Weight rows are interpreted as 16-byte vectors where the block size allows it (q4_K, q5_K).
+#if defined(DATA_A_Q4_K)
+layout (binding = 0) readonly buffer A {block_q4_K_packed128 data_a[];};
+#elif defined(DATA_A_Q5_K)
+layout (binding = 0) readonly buffer A {block_q5_K_packed128 data_a[];};
+#elif defined(DATA_A_Q6_K)
+layout (binding = 0) readonly buffer A {block_q6_K_packed16 data_a[];};
+#else
+#error unimplemented
+#endif
+layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+layout (binding = 3) readonly buffer IDS {int data_ids[];};
+layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
+
+layout (push_constant) uniform parameter
+{
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+
+    uint nei0;
+    uint nei1;
+    uint nbi1;
+    uint ne11;
+    uint n_experts;
+    uint row_ids_offset;
+} p;
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 128;  // = weight rows per workgroup
+layout (constant_id = 1) const uint NC = 16;           // activation rows per tile (multiple of 4)
+
+// Superblocks (256 values of K) whose activations are resident in shared memory at once.
+// The weights of one lane are streamed with no staging, so this only bounds the shared memory
+// footprint: NC * SB_PER_CHUNK * 256 bytes of int8 plus scales.
+#define SB_PER_CHUNK 2u
+#define SUBS (SB_PER_CHUNK * 8u)   // 32-wide q8_1 blocks per chunk
+
+shared ivec4 b_qs[NC * SUBS * 2];  // [col][sub][half]: 32 int8 values per sub
+shared vec2  b_ds[NC * SUBS];      // [col][sub]: (d, d * sum(qs))
+shared u16vec2 row_ids[NC];
+shared uint b_row_ib[NC];          // q8_1 block index (units of 32 values) of each activation row
+
+// Signed int8 dot product accumulate. Operands are always small enough that saturation never fires.
+int dot4(int a, int b, int acc) {
+    return dotPacked4x8AccSatEXT(a, b, acc);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-type weight block handling: load one 256-value block of this lane's row into registers
+// (struct wblk) and accumulate one 32-value sub-block against all active tile columns.
+// ---------------------------------------------------------------------------------------------
+
+#if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+
+#if defined(DATA_A_Q4_K)
+#define WB_VECS 9
+#else
+#define WB_VECS 11
+#endif
+
+struct wblk {
+    uvec4 v[WB_VECS];
+};
+
+wblk load_wblk(uint ib) {
+    wblk w;
+    [[unroll]] for (uint i = 0; i < WB_VECS; i++) {
+#if defined(DATA_A_Q4_K)
+        w.v[i] = data_a[ib].q4k[i];
+#else
+        w.v[i] = data_a[ib].q5k[i];
+#endif
+    }
+    return w;
+}
+
+// scale/min of sub-block s (0..7) from the 12 packed bytes held in v[0].yzw
+void get_scale_min(const wblk w, uint s, out float sc, out float mn) {
+    const uint j = s & 3u;
+    const uint sj  = (w.v[0][1 + (j >> 2)]       >> (8u * (j & 3u)))       & 0xFFu;
+    const uint sj4 = (w.v[0][1 + ((j + 4u) >> 2)] >> (8u * ((j + 4u) & 3u))) & 0xFFu;
+    const uint sj8 = (w.v[0][1 + ((j + 8u) >> 2)] >> (8u * ((j + 8u) & 3u))) & 0xFFu;
+    uint scv, mnv;
+    if (s < 4u) {
+        scv = sj & 0x3Fu;
+        mnv = sj4 & 0x3Fu;
+    } else {
+        scv = (sj8 & 0x0Fu) | ((sj >> 6) << 4);
+        mnv = (sj8 >> 4)    | ((sj4 >> 6) << 4);
+    }
+    sc = float(scv);
+    mn = float(mnv);
+}
+
+// Accumulate sub-block `s` of the block in `w` (global sub index within the chunk: sbase + s)
+void compute_wblk(const wblk w, uint chunk_sub0, uint nc, inout float acc[NC]) {
+    const vec2 dm = vec2(unpackHalf2x16(w.v[0].x));
+    [[unroll]] for (uint s = 0; s < 8; s++) {
+        float sc, mn;
+        get_scale_min(w, s, sc, mn);
+        const float A  = dm.x * sc;
+        const float Mn = -(dm.y * mn);
+
+        // unpack 32 weights (4-bit, plus the fifth bit for q5_K) of this sub-block
+        int q[8];
+#if defined(DATA_A_Q4_K)
+        const uint g = s >> 1;
+        const uint shift = (s & 1u) * 4u;
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            q[i] = int((w.v[1 + 2 * g + (i >> 2)][i & 3] >> shift) & 0x0F0F0F0Fu);
+        }
+#else
+        const uint g = s >> 1;
+        const uint shift = (s & 1u) * 4u;
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            const uint lo = (w.v[3 + 2 * g + (i >> 2)][i & 3] >> shift) & 0x0F0F0F0Fu;
+            const uint hi = ((w.v[1 + (i >> 2)][i & 3] >> s) & 0x01010101u) << 4;
+            q[i] = int(lo | hi);
+        }
+#endif
+
+        const uint sub = chunk_sub0 + s;
+        [[unroll]] for (uint c0 = 0; c0 < NC; c0 += 4) {
+            if (c0 < nc) {
+                [[unroll]] for (uint cc = 0; cc < 4; cc++) {
+                    const uint c = c0 + cc;
+                    const uint bi = (c * SUBS + sub) * 2;
+                    const ivec4 b0 = b_qs[bi];
+                    const ivec4 b1 = b_qs[bi + 1];
+                    const vec2 ds = b_ds[c * SUBS + sub];
+                    int t = 0;
+                    t = dot4(q[0], b0.x, t);
+                    t = dot4(q[1], b0.y, t);
+                    t = dot4(q[2], b0.z, t);
+                    t = dot4(q[3], b0.w, t);
+                    t = dot4(q[4], b1.x, t);
+                    t = dot4(q[5], b1.y, t);
+                    t = dot4(q[6], b1.z, t);
+                    t = dot4(q[7], b1.w, t);
+                    acc[c] = fma(float(t) * A, ds.x, fma(Mn, ds.y, acc[c]));
+                }
+            }
+        }
+    }
+}
+
+#elif defined(DATA_A_Q6_K)
+
+struct wblk {
+    uint ql[32];     // 128 bytes
+    uint qh[16];     // 64 bytes
+    uint sc[4];      // 16 int8 scales
+    float d;
+};
+
+wblk load_wblk(uint ib) {
+    wblk w;
+    [[unroll]] for (uint i = 0; i < 32; i++) {
+        w.ql[i] = uint(data_a[ib].ql[2 * i]) | (uint(data_a[ib].ql[2 * i + 1]) << 16);
+    }
+    [[unroll]] for (uint i = 0; i < 16; i++) {
+        w.qh[i] = uint(data_a[ib].qh[2 * i]) | (uint(data_a[ib].qh[2 * i + 1]) << 16);
+    }
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+        w.sc[i] = uint(uint16_t(data_a[ib].scales[2 * i])) | (uint(uint16_t(data_a[ib].scales[2 * i + 1])) << 16);
+    }
+    w.d = float(data_a[ib].d);
+    return w;
+}
+
+void compute_wblk(const wblk w, uint chunk_sub0, uint nc, inout float acc[NC]) {
+    [[unroll]] for (uint s = 0; s < 8; s++) {
+        const uint g = s >> 2;
+        const uint j = s & 3u;
+        const uint ql_shift = (j >> 1) * 4u;
+        const uint qh_shift = j * 2u;
+
+        int q[8];
+        [[unroll]] for (uint i = 0; i < 8; i++) {
+            const uint ql = (w.ql[g * 16 + (j & 1u) * 8 + i] >> ql_shift) & 0x0F0F0F0Fu;
+            const uint qh = ((w.qh[g * 8 + i] >> qh_shift) & 0x03030303u) << 4;
+            // subtract 32 from each byte via bit tricks (no repacking)
+            q[i] = int((((ql | qh) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+        }
+
+        // two int8 scales per sub-block: values 0..15 and 16..31
+        const uint scw = w.sc[s >> 1];
+        const int sc0 = bitfieldExtract(int(scw), int((s & 1u) * 16u), 8);
+        const int sc1 = bitfieldExtract(int(scw), int((s & 1u) * 16u + 8u), 8);
+
+        const uint sub = chunk_sub0 + s;
+        [[unroll]] for (uint c0 = 0; c0 < NC; c0 += 4) {
+            if (c0 < nc) {
+                [[unroll]] for (uint cc = 0; cc < 4; cc++) {
+                    const uint c = c0 + cc;
+                    const uint bi = (c * SUBS + sub) * 2;
+                    const ivec4 b0 = b_qs[bi];
+                    const ivec4 b1 = b_qs[bi + 1];
+                    const vec2 ds = b_ds[c * SUBS + sub];
+                    int lo = 0, hi = 0;
+                    lo = dot4(q[0], b0.x, lo);
+                    lo = dot4(q[1], b0.y, lo);
+                    lo = dot4(q[2], b0.z, lo);
+                    lo = dot4(q[3], b0.w, lo);
+                    hi = dot4(q[4], b1.x, hi);
+                    hi = dot4(q[5], b1.y, hi);
+                    hi = dot4(q[6], b1.z, hi);
+                    hi = dot4(q[7], b1.w, hi);
+                    acc[c] = fma(float(lo * sc0 + hi * sc1), w.d * ds.x, acc[c]);
+                }
+            }
+        }
+    }
+}
+#endif
+
+void main() {
+    const uint tile_idx = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile_idx >= data_row_map[0]) {
+        return;
+    }
+    const uint expert_idx = data_row_map[1 + 2 * tile_idx];
+    const uint nc = data_row_map[2 + 2 * tile_idx];          // valid activation rows in this tile
+    const uint row_begin = tile_idx * NC;
+
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row = gl_WorkGroupID.x * BLOCK_SIZE + tid;
+    const bool row_ok = row < p.M;
+    // lanes past the last row re-read the last row (result is discarded) so loads stay in bounds
+    const uint row_ld = min(row, p.M - 1u);
+
+    if (tid < nc) {
+        const uint packed_row_id = data_row_map[p.row_ids_offset + row_begin + tid];
+        const u16vec2 rid = u16vec2(packed_row_id & 0xffffu, packed_row_id >> 16);
+        row_ids[tid] = rid;
+        b_row_ib[tid] = (uint(rid.y) * p.batch_stride_b + (uint(rid.x) % p.ne11) * p.stride_b) / QUANT_K_Q8_1;
+    }
+    barrier();
+
+    const uint nsb = p.K / QUANT_K;   // superblocks per row
+    const uint ib_row = expert_idx * (p.batch_stride_a / QUANT_K) + row_ld * (p.stride_a / QUANT_K);
+
+    float acc[NC];
+    [[unroll]] for (uint c = 0; c < NC; c++) {
+        acc[c] = 0.0;
+    }
+
+    // Issue the first weight block before staging activations so its latency overlaps the staging.
+    wblk cur = load_wblk(ib_row);
+
+    for (uint cs = 0; cs < nsb; cs += SB_PER_CHUNK) {
+        const uint nsb_c = min(SB_PER_CHUNK, nsb - cs);
+
+        // stage the tile's activations for this chunk
+        const uint n_items = nc * nsb_c * 16u;   // 16 = 8 subs * 2 halves
+        for (uint i = tid; i < n_items; i += BLOCK_SIZE) {
+            const uint c = i / (nsb_c * 16u);
+            const uint r = i - c * (nsb_c * 16u);
+            const uint sub = r >> 1;
+            const uint half_ = r & 1u;
+            const uint gb = b_row_ib[c] + cs * 8u + sub;
+            b_qs[(c * SUBS + sub) * 2 + half_] = data_b[gb >> 2].qs[(gb & 3u) * 2 + half_];
+            if (half_ == 0u) {
+                b_ds[c * SUBS + sub] = vec2(data_b[gb >> 2].ds[gb & 3u]);
+            }
+        }
+        barrier();
+
+        for (uint sbi = 0; sbi < nsb_c; sbi++) {
+            wblk nxt = cur;
+            if (cs + sbi + 1 < nsb) {
+                nxt = load_wblk(ib_row + cs + sbi + 1);
+            }
+            compute_wblk(cur, sbi * 8u, nc, acc);
+            cur = nxt;
+        }
+        barrier();
+    }
+
+    if (row_ok) {
+        [[unroll]] for (uint c = 0; c < NC; c++) {
+            if (c < nc) {
+                const u16vec2 rid = row_ids[c];
+                data_d[uint(rid.y) * p.batch_stride_d + uint(rid.x) * p.stride_d + row] = acc[c];
+            }
+        }
+    }
+}
