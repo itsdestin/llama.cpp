@@ -1103,6 +1103,10 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
+    // MUL_MAT_ID for few rows per expert: one lane per weight row, no shared-memory weight staging (mul_mat_id_rows.comp)
+    vk_pipeline pipeline_mmid_rows[GGML_TYPE_COUNT];
+    int32_t mmid_rows_mode = 0;     // -1 off (GGML_VK_DISABLE_MMID_ROWS), 0 by hardware and rows per expert, 1 forced (GGML_VK_FORCE_MMID_ROWS)
+    uint32_t mmid_rows_tile = 16;   // activation rows per expert tile (also the count_experts row tile size)
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];

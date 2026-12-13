@@ -14848,6 +14848,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
+    // Vulkan row-per-lane MUL_MAT_ID (few rows per expert; q4_K/q5_K/q6_K, K % 256 == 0). It is on by default only on some
+    // GPUs; elsewhere set GGML_VK_FORCE_MMID_ROWS=1 to run these cases through it. Tiles hold 16 activation rows, a workgroup
+    // 128 weight rows. The default limit on the average rows per expert is 128 (q4_K), 64 (q5_K) and 32 (q6_K): keep in sync
+    // with ggml_vk_mmid_rows_max_rpe() in ggml-vulkan.cpp.
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        const int max_rpe = type_a == GGML_TYPE_Q4_K ? 128 : type_a == GGML_TYPE_Q5_K ? 64 : 32;
+        // rows per expert that are not a multiple of the 16-row tile (1, 5, 17, ...), odd M and M of one row, K of one and
+        // of three superblocks (q6_K blocks are 210 bytes, so an odd block count leaves rows only 2-byte aligned)
+        for (int64_t m : {1, 127, 129, 200}) {
+            for (int64_t n : {1, 5, 16, 17, 33}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, m, n, 512));
+            }
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, m, 70, 256));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, true,  m, 33, 768));
+        }
+        // 64 experts, 3 tokens x 2 used: at most 6 experts get rows, the others are empty
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 2, false, 130, 3, 512));
+        // nearly all ids hit the same expert (several full tiles for one expert, the rest empty), and skipped ids
+        test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, 32, 4, false, 130, 37, 512));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 130, 21, 512, 0, false, true));
+        // experts strided inside a larger tensor, ids with an offset
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 130, 21, 512, 160, true));
+        // the limit: average rows per expert = n * n_used / n_mats = max_rpe - 1, max_rpe, max_rpe + 1 (8 experts, 2 used)
+        for (int n : {4 * max_rpe - 4, 4 * max_rpe, 4 * max_rpe + 4}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 129, n, 256));
+        }
+    }
     // CUDA few-row MMQ for NVFP4 (also in the loop above): 8-bit src1 (by default and with GGML_PREC_Q8) from 7 tokens (DGX Spark: 9),
     // 4-bit src1 only with GGML_PREC_Q4, from 6 tokens (DGX Spark: 8), K = 8 units and not a multiple of 256
     for (int64_t n : {7, 8, 9, 21, 24}) {
