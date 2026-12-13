@@ -2390,6 +2390,36 @@ static bool ggml_vk_moe_vec_shader(const vk_device & device, ggml_type type, siz
 
 static constexpr uint32_t matmul_fp16_vector_width = 8;
 
+// Row-per-lane MUL_MAT_ID kernel: weight rows per workgroup (the tile's activation rows are device->mmid_rows_tile).
+static constexpr uint32_t mmid_rows_wg = 128;
+
+// Whether the kernel is used by default on this device. WHY only here: it was measured on exactly one chip, the Radeon
+// 8060S (RDNA3.5, RADV, unified LPDDR5X), where it needs 0.4-0.7x the time of the tiled matmul. What we know about the
+// cause: on that chip the tiled matmul at ~16 rows per expert is bound by shader-core latency (its time follows the core
+// clock, 800 -> 1600 MHz = 1.7x faster), while this kernel is bound by streaming the weights (same clock change = 1.2x).
+// What we do not know is how that carries to other GPUs: on an RTX 4070 SUPER (forced on) it was neutral at best and up
+// to 2x slower for some shapes, and there is no data for discrete RDNA3. The condition is therefore the measured set, not
+// a claimed mechanism; `uma` is only the nearest thing Vulkan reports to "memory-bandwidth-limited".
+// GGML_VK_FORCE_MMID_ROWS=1 enables the kernel everywhere (testing), GGML_VK_DISABLE_MMID_ROWS=1 disables it everywhere.
+static bool ggml_vk_mmid_rows_default_on(const vk_device& device) {
+    return device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA3 && device->uma;
+}
+
+// Largest average number of rows per expert (n_used * n_tokens / n_experts) for which the kernel is used by default.
+// WHY these numbers: the kernel re-reads an expert's weights once per 16-row tile, so its time keeps growing with the rows
+// per expert while the tiled matmul (64-row tiles) flattens out; the two curves cross somewhere. Each limit is the largest
+// power of two at which the kernel was at least 5% faster than the tiled matmul in every shape of the sweep (8, 32 and 256
+// experts, 512-14336 weight rows, rows per expert 8..4096, Radeon 8060S); q6_K, whose 210-byte blocks cost the most weight bytes and
+// ALU per row, crosses earliest. Beyond the limit the tiled matmul is used. 0 = never use.
+static uint32_t ggml_vk_mmid_rows_max_rpe(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q4_K: return 128;
+        case GGML_TYPE_Q5_K: return 64;
+        case GGML_TYPE_Q6_K: return 32;
+        default:             return 0;
+    }
+}
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -4807,6 +4837,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_count_experts_bf16, "count_experts_bf16", count_experts_bf16_len, count_experts_bf16_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
     }
 
+    // (upstream dropped the GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT guard when shaders moved to on-demand shaderc)
+    // Row-per-lane MUL_MAT_ID kernel for few rows per expert (see mul_mat_id_rows.comp).
+    if (device->integer_dot_product && device->integer_dot_signed && device->mmid_rows_mode >= 0 &&
+        (device->mmid_rows_mode > 0 || ggml_vk_mmid_rows_default_on(device))) {
+        const std::vector<uint32_t> spec = { mmid_rows_wg, device->mmid_rows_tile };
+        const std::array<uint32_t, 3> wg_denoms = { mmid_rows_wg, device->mmid_rows_tile, 1 };
+        const uint32_t mmid_rows_bindings = 5;
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q4_K], "mul_mat_id_rows_q4_k_q8_1", mul_mat_id_rows_q4_k_q8_1_len, mul_mat_id_rows_q4_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q5_K], "mul_mat_id_rows_q5_k_q8_1", mul_mat_id_rows_q5_k_q8_1_len, mul_mat_id_rows_q5_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q6_K], "mul_mat_id_rows_q6_k_q8_1", mul_mat_id_rows_q6_k_q8_1_len, mul_mat_id_rows_q6_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+    }
+
     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it
     // needs at least 16 lanes, pinned to a known size.
     if (device->subgroup_basic && device->subgroup_shuffle && device->subgroup_require_full_support && device->subgroup_size >= 16) {
@@ -6453,6 +6495,14 @@ vk_device ggml_vk_get_device(size_t idx) {
                                 ((device->vendor_id == VK_VENDOR_ID_INTEL && (device->architecture == INTEL_XE2 || (device->architecture == INTEL_XE1 && device->uma))) ||
                                  (device->subgroup_size == 32 && device->coopmat_support_16x16x16_f32acc && (getenv("GGML_VK_FORCE_XE_FA") != nullptr)));
 #endif
+
+        // read before the pipelines are created: it decides whether the row-per-lane MUL_MAT_ID pipelines exist
+        device->mmid_rows_mode = 0;
+        if (getenv("GGML_VK_DISABLE_MMID_ROWS")) {
+            device->mmid_rows_mode = -1;
+        } else if (getenv("GGML_VK_FORCE_MMID_ROWS")) {
+            device->mmid_rows_mode = 1;
+        }
 
         ggml_vk_load_shaders(device);
 
@@ -9840,6 +9890,15 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                         !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+
+    // Few rows per expert (many small experts, short batch): the tiled matmuls are mostly padding there, so use the
+    // row-per-lane kernel instead. The average rows per expert is known from the shapes alone.
+    if (quantize_y && !qx_needs_dequant && ctx->device->pipeline_mmid_rows[src0->type] &&
+        ne10 % 256 == 0 && ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
+        CEIL_DIV(ne01, mmid_rows_wg) <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+        (ctx->device->mmid_rows_mode > 0 || (nei0 * nei1) <= (uint64_t)ggml_vk_mmid_rows_max_rpe(src0->type) * n_as)) {
+        pipeline = ctx->device->pipeline_mmid_rows[src0->type];
+    }
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
