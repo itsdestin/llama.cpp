@@ -100,6 +100,19 @@ static uint32_t epilogue_push_constant_size(uint32_t anchor_size, size_t n_tenso
     return (anchor_size + 3) / 4 * 4 + 4 * (uint32_t) n_tensors;
 }
 
+// A rope step also passes its theta_scale in the push constants, right after the tensor offsets. WHY not
+// as a literal in the code: a compile-time base lets the driver evaluate pow(theta_scale, j) when it
+// builds the pipeline, which rounds differently from the pow the separate ROPE shader runs on the
+// GPU, and theta feeds sin/cos, so every rotated element moved by a few ulps.
+static size_t epilogue_immediates(const vk_epilogue & ep) {
+    for (const vk_epilogue_step & s : ep.steps) {
+        if (s.op == GGML_OP_ROPE) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 size_t ggml_vk_codegen_max_tensors(const vk_device & device, size_t anchor_push_constant_size) {
     // For testing: GGML_VK_CODEGEN_PUSH_LIMIT=128 simulates a device with the minimum push constant size.
     static const char * env = getenv("GGML_VK_CODEGEN_PUSH_LIMIT");
@@ -457,7 +470,8 @@ struct epilogue_search {
         if (!make_step(cgraph, anchor_idx, i, x, row_size, rules.ready, rules.max_binding_size, rules.plan, ep, step)) {
             return false;
         }
-        if (ep.tensors.size() + outputs > rules.max_tensors || ep.buffers.size() + outputs > rules.max_buffers) {
+        const size_t immediates = step.op == GGML_OP_ROPE ? 1 : epilogue_immediates(ep);
+        if (ep.tensors.size() + immediates + outputs > rules.max_tensors || ep.buffers.size() + outputs > rules.max_buffers) {
             ep.truncate_tensors(n_tensors);
             return false;
         }
@@ -624,7 +638,7 @@ static bool finish_branches(epilogue_search & s, int x_idx, const std::vector<br
         add_store_branch(s, x_idx, outputs);
     }
     std::sort(idxs.begin(), idxs.end()); // can_fuse needs them in graph order
-    return s.ep.tensors.size() <= s.rules.max_tensors && s.ep.buffers.size() <= s.rules.max_buffers &&
+    return s.ep.tensors.size() + epilogue_immediates(s.ep) <= s.rules.max_tensors && s.ep.buffers.size() <= s.rules.max_buffers &&
            (int) idxs.size() - 1 <= VK_EPILOGUE_MAX_NODES && can_fuse(s, idxs, outputs);
 }
 
@@ -904,7 +918,15 @@ static void emit_step(std::ostringstream & c, const vk_epilogue & ep, const vk_e
         case GGML_OP_SUB: c << in << "x = " << (s.x_is_src1 ? other + " - x" : "x - " + other) << ";\n"; break;
         case GGML_OP_DIV: c << in << "x = " << (s.x_is_src1 ? other + " / x" : "x / " + other) << ";\n"; break;
         case GGML_OP_SCALE:
-            c << in << "x = x * " << float_literal(s.params[0]) << " + " << float_literal(s.params[1]) << ";\n";
+            // precise x forbids the contraction that the SCALE shader's a * scale + bias gets, so write that fma
+            // out when there is a bias. Without one the product alone stays a plain precise multiply: an fma
+            // with a zero addend gets folded into an ordinary multiply that may be reassociated with the
+            // anchor's last multiply, e.g. RMS_NORM's x * rsqrt(mean), and then rounds differently.
+            if (s.params[1] == 0.0f) {
+                c << in << "x = x * " << float_literal(s.params[0]) << ";\n";
+            } else {
+                c << in << "x = fma(x, " << float_literal(s.params[0]) << ", " << float_literal(s.params[1]) << ");\n";
+            }
             break;
         case GGML_OP_SQR:
             c << in << "x = x * x;\n";
@@ -1103,7 +1125,9 @@ static void emit_row_phase(std::ostringstream & c, const vk_epilogue & ep, const
              "                          component == 2u ? EPILOGUE_OFFS(" << s.operand + 2 << ") : EPILOGUE_OFFS(" << s.operand + 3 <<
              ");\n";
     }
-    c << "    float theta = float(" << position << ") * pow(" << float_literal(r.theta_scale) << ", float(j));\n";
+    // precise: keeps the compiler from folding the multiplication into the 1/2pi that sin and cos apply
+    c << "    precise float theta = float(" << position << ") * pow(uintBitsToFloat(EPILOGUE_OFFS(" << ep.tensors.size() <<
+         ")), float(j));\n";
     if (s.index >= 0) {
         c << "    theta /= " << element(ep, s.index, "j * " + u32(element_stride(ep.tensors[s.index].tensor, 0))) << ";\n";
     }
@@ -1127,7 +1151,7 @@ static std::string generate_epilogue_glsl(const vk_epilogue & ep, uint32_t first
     const std::string out_access = ep.aliased ? "writeonly" : "restrict writeonly";
     std::ostringstream c;
     // The anchor shader declares the array of element offsets before it includes this code.
-    c << "// epilogue_offs[" << ep.tensors.size() << "]\n"
+    c << "// epilogue_offs[" << ep.tensors.size() + epilogue_immediates(ep) << "]\n"
          "#include \"unary_ops.glsl\"\n"
          "\n";
     // one binding per buffer, read only or written only (an output is never read)
@@ -1151,9 +1175,12 @@ static std::string generate_epilogue_glsl(const vk_epilogue & ep, uint32_t first
              "\n";
     }
     // epilogue() returns the trunk's result to the anchor shader (see store_hook.glsl).
+    // WHY precise: a fused chain must round like the same ops run one by one. Without it the compiler
+    // reassociates across the op boundary, e.g. (x * rsqrt(mean)) * scale becomes x * (rsqrt(mean) * scale)
+    // for RMS_NORM + SCALE, which is a legal but different rounding that moved Qwen4's output (KLD 0.017).
     c << "float epilogue(const uint anchor_element, const float value) {\n"
          "    const uint idx = anchor_element;\n"
-         "    float x = value;\n";
+         "    precise float x = value;\n";
     for (const vk_epilogue_step & s : ep.steps) {
         if (s.branch != -1) {
             continue;
@@ -1185,7 +1212,7 @@ static std::string generate_epilogue_glsl(const vk_epilogue & ep, uint32_t first
                 emit_view_select(c, branch.view, in);
                 in += "    ";
             }
-            c << in << "float x = trunk;\n";
+            c << in << "precise float x = trunk;\n";
             for (const vk_epilogue_step & s : ep.steps) {
                 if (s.branch == (int) b) {
                     emit_step(c, ep, s, in);
@@ -1291,7 +1318,7 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
 
     const auto t_start = std::chrono::steady_clock::now();
     const std::string recipe = ggml_vk_shader_recipe(device, anchor->shader_size, anchor->shader_data);
-    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), epilogue, ep.tensors.size());
+    auto result = ggml_vk_compile_variant(recipe.size(), recipe.data(), epilogue, ep.tensors.size() + epilogue_immediates(ep));
     if (result.spirv.empty()) {
         GGML_LOG_WARN("ggml_vulkan: skipping fusion for %s: %s\n", anchor->name.c_str(), result.error.c_str());
         if (codegen_verbose()) {
@@ -1306,7 +1333,7 @@ static vk_pipeline find_or_compile_pipeline(vk_device & device, const vk_pipelin
     const auto   t_driver   = std::chrono::steady_clock::now();
     const std::string name = anchor->name + "_ep" + std::to_string(device->generated_pipeline_count++);
     vk_pipeline pipeline = ggml_vk_create_pipeline_variant(device, anchor, name, result.spirv,
-        epilogue_push_constant_size(anchor->push_constant_size, ep.tensors.size()), first_binding + (uint32_t) ep.buffers.size());
+        epilogue_push_constant_size(anchor->push_constant_size, ep.tensors.size() + epilogue_immediates(ep)), first_binding + (uint32_t) ep.buffers.size());
     cache[epilogue] = pipeline;
     by_signature[signature] = pipeline;
 
@@ -1345,6 +1372,13 @@ void ggml_vk_codegen_dispatch_args(const ggml_backend_vk_context * ctx,
         // the element size of the binding: float16_t, or 4 bytes (float, int)
         const size_t esize = t.tensor->type == GGML_TYPE_F16 ? 2 : 4;
         args.push_constants.push_back((uint32_t) ((args.misalign[t.buffer] + t.offset) / esize));
+    }
+    for (const vk_epilogue_step & s : ep.steps) {
+        if (s.op == GGML_OP_ROPE) {
+            uint32_t bits;
+            memcpy(&bits, &s.rope.theta_scale, sizeof(bits));
+            args.push_constants.push_back(bits);
+        }
     }
 }
 
