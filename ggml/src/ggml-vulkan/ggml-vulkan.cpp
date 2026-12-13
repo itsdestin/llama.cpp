@@ -2195,6 +2195,35 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
 
 static constexpr uint32_t matmul_fp16_vector_width = 8;
 
+// Row-per-lane MUL_MAT_ID kernel: weight rows per workgroup (the tile's activation rows are device->mmid_rows_tile).
+static constexpr uint32_t mmid_rows_wg = 128;
+
+// WHY gated: tuned and measured only on RDNA3.5 APUs (Radeon 8060S). The kernel's math runs on the vector ALUs
+// rather than the matrix cores, so it is not assumed to pay off where memory is much faster or the matrix
+// cores much stronger (discrete cards).
+static bool ggml_vk_mmid_rows_supported(const vk_device& device) {
+    return device->integer_dot_product && device->integer_dot_signed &&
+           device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA3 && device->uma;
+}
+
+// Largest average number of rows per expert (n_used * n_tokens / n_experts) for which the row-per-lane kernel
+// beats the tiled matmul. Measured on Radeon 8060S: still ahead at 256 rows/expert (256 experts) and 512 rows/expert
+// (8 experts) for q4_K and q5_K, but q6_K (210-byte blocks, more weight bytes re-read per tile) is ahead at 64 and
+// behind at 128. 0 = never use.
+// GGML_VK_MMID_ROWS_MAX_RPE overrides it for all types (0 disables the kernel).
+static uint32_t ggml_vk_mmid_rows_max_rpe(ggml_type type) {
+    static const char * env = getenv("GGML_VK_MMID_ROWS_MAX_RPE");
+    if (env) {
+        return (uint32_t) atoi(env);
+    }
+    switch (type) {
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K: return 256;
+        case GGML_TYPE_Q6_K: return 64;
+        default:             return 0;
+    }
+}
+
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
@@ -4453,18 +4482,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-    if (device->integer_dot_product && device->integer_dot_signed) {
-        // WHY: tile/threads are specialization constants so they can be tuned without rebuilding the shader.
-        const uint32_t rows_wg = 128;
-        // DEV KNOBS (to be replaced by measured constants): tile columns, and the avg rows/expert limit
-        if (const char * e = getenv("GGML_VK_MMID_ROWS_NC")) { device->mmid_rows_tile = (uint32_t)atoi(e); }
-        if (const char * e = getenv("GGML_VK_MMID_ROWS_RPE")) { device->mmid_rows_max_rpe = (uint32_t)atoi(e); }
-        const uint32_t rows_nc = device->mmid_rows_tile;
-        const std::vector<uint32_t> spec = { rows_wg, rows_nc };
+    // Row-per-lane MUL_MAT_ID kernel for few rows per expert (see mul_mat_id_rows.comp).
+    if (ggml_vk_mmid_rows_supported(device)) {
+        const std::vector<uint32_t> spec = { mmid_rows_wg, device->mmid_rows_tile };
+        const std::array<uint32_t, 3> wg_denoms = { mmid_rows_wg, device->mmid_rows_tile, 1 };
         const uint32_t mmid_rows_bindings = 5;
-        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q4_K], "mul_mat_id_rows_q4_k_q8_1", mul_mat_id_rows_q4_k_q8_1_len, mul_mat_id_rows_q4_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), {rows_wg, rows_nc, 1}, spec, 1, true);
-        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q5_K], "mul_mat_id_rows_q5_k_q8_1", mul_mat_id_rows_q5_k_q8_1_len, mul_mat_id_rows_q5_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), {rows_wg, rows_nc, 1}, spec, 1, true);
-        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q6_K], "mul_mat_id_rows_q6_k_q8_1", mul_mat_id_rows_q6_k_q8_1_len, mul_mat_id_rows_q6_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), {rows_wg, rows_nc, 1}, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q4_K], "mul_mat_id_rows_q4_k_q8_1", mul_mat_id_rows_q4_k_q8_1_len, mul_mat_id_rows_q4_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q5_K], "mul_mat_id_rows_q5_k_q8_1", mul_mat_id_rows_q5_k_q8_1_len, mul_mat_id_rows_q5_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
+        ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q6_K], "mul_mat_id_rows_q6_k_q8_1", mul_mat_id_rows_q6_k_q8_1_len, mul_mat_id_rows_q6_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
     }
 #endif
 
@@ -8963,11 +8988,11 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
 
-    // Few rows per expert (many small experts, short batch): tiled matmuls are mostly padding there, so use the
-    // row-per-lane kernel instead. Average rows per expert is known from the shapes alone.
+    // Few rows per expert (many small experts, short batch): the tiled matmuls are mostly padding there, so use the
+    // row-per-lane kernel instead. The average rows per expert is known from the shapes alone.
     if (quantize_y && !qx_needs_dequant && ctx->device->pipeline_mmid_rows[src0->type] &&
-        ctx->device->mmid_rows_max_rpe > 0 && ne10 % 256 == 0 &&
-        (nei0 * nei1) <= (uint64_t)ctx->device->mmid_rows_max_rpe * n_as) {
+        ne10 % 256 == 0 && ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
+        (nei0 * nei1) <= (uint64_t)ggml_vk_mmid_rows_max_rpe(src0->type) * n_as) {
         pipeline = ctx->device->pipeline_mmid_rows[src0->type];
     }
 

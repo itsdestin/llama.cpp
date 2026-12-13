@@ -1105,8 +1105,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_count_experts;
     // MUL_MAT_ID for few rows per expert: one lane per weight row, no shared-memory weight staging (mul_mat_id_rows.comp)
     vk_pipeline pipeline_mmid_rows[GGML_TYPE_COUNT];
-    uint32_t mmid_rows_tile = 16;   // activation rows per tile (also the count_experts row tile size)
-    uint32_t mmid_rows_max_rpe = 0; // use when avg rows per expert <= this; 0 disables
+    uint32_t mmid_rows_tile = 16;   // activation rows per expert tile (also the count_experts row tile size)
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
