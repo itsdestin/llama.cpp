@@ -162,7 +162,9 @@ __device__ __forceinline__ uint4 load_f32x8_as_f16(const float * p) {
 // PAIRED (fused FFN gate+up+GLU): the 256 weight rows of the tile are 128 gate rows followed by the same 128 output rows of
 // the up matrix, so each wave holds two gate and two up accumulator tiles for the same outputs and the GLU is applied in
 // registers before the store. Same LDS traffic per WMMA as the plain kernel (4 weight + 4 token fragments per 16 WMMAs).
-template <bool PAIRED, bool DIRECT_F32>
+// WHY no DIRECT_F32 here: the host only reads F32 activations directly for <= 3 row tiles, and this kernel starts at M >= 1024
+// (>= 4 tiles of 256 rows), so a direct-F32 variant could never be launched.
+template <bool PAIRED>
 __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dense_wmma_args a) {
 #if defined(AMD_WMMA_AVAILABLE)
     constexpr int BM = 256;
@@ -233,15 +235,9 @@ __global__ void __launch_bounds__(256) dense_q8_0_256x128_wmma_kernel(const dens
         __builtin_memcpy(&S.w_q[0], blk + 2,  16);
         __builtin_memcpy(&S.w_q[1], blk + 18, 16);
         if (b_live) {
-            if constexpr (DIRECT_F32) {
-                const float * p = (const float *) a.y + b_base + (int64_t) kb * 32;
-                S.b_reg[0] = load_f32x8_as_f16(p);
-                S.b_reg[1] = load_f32x8_as_f16(p + 8);
-            } else {
-                const half * p = (const half *) a.y + b_base + (int64_t) kb * 32;
-                S.b_reg[0] = *(const uint4 *) (p);
-                S.b_reg[1] = *(const uint4 *) (p + 8);
-            }
+            const half * p = (const half *) a.y + b_base + (int64_t) kb * 32;
+            S.b_reg[0] = *(const uint4 *) (p);
+            S.b_reg[1] = *(const uint4 *) (p + 8);
         } else {
             S.b_reg[0] = make_uint4(0, 0, 0, 0);
             S.b_reg[1] = make_uint4(0, 0, 0, 0);
@@ -634,9 +630,10 @@ template <int TYPE, bool PAIRED, bool DIRECT_F32>
 static void launch_dense_impl(const dense_wmma_args & a, cudaStream_t stream) {
     const int bm_out = dense_bm_out(TYPE, a.M, PAIRED);
     const dim3 grid((a.M + bm_out - 1) / bm_out, (a.N + DENSE_BN - 1) / DENSE_BN);
-    if constexpr (TYPE == MMID_Q8_0) { // the 256x128 kernel is Q8_0-only: other types cannot reach it
+    // the 256x128 kernel is Q8_0-only and never takes direct F32 input (M >= 1024 means >= 4 row tiles, see launch_dense)
+    if constexpr (TYPE == MMID_Q8_0 && !DIRECT_F32) {
         if (a.M >= DENSE_Q8_0_256X128_MIN_M) {
-            dense_q8_0_256x128_wmma_kernel<PAIRED, DIRECT_F32><<<grid, 256, 0, stream>>>(a);
+            dense_q8_0_256x128_wmma_kernel<PAIRED><<<grid, 256, 0, stream>>>(a);
             return;
         }
     }
@@ -649,9 +646,9 @@ static void launch_dense_impl(const dense_wmma_args & a, cudaStream_t stream) {
 
 template <int TYPE>
 static void launch_dense(const dense_wmma_args & a, bool paired, bool direct_f32, cudaStream_t stream) {
+    // WHY no <paired, direct_f32> instantiation: the host only sets direct_f32 for the plain (not paired) kernel.
     if (paired) {
-        if (direct_f32) { launch_dense_impl<TYPE, true,  true >(a, stream); }
-        else            { launch_dense_impl<TYPE, true,  false>(a, stream); }
+        launch_dense_impl<TYPE, true, false>(a, stream);
     } else {
         if (direct_f32) { launch_dense_impl<TYPE, false, true >(a, stream); }
         else            { launch_dense_impl<TYPE, false, false>(a, stream); }
@@ -904,10 +901,6 @@ bool ggml_cuda_mul_mat_id_wmma(
     if (!GGML_CUDA_CC_IS_GFX1151(cc)) {
         return false;
     }
-    static const int disabled = [] { const char * s = getenv("GGML_CUDA_MMID_WMMA"); return s && atoi(s) == 0 ? 1 : 0; }();
-    if (disabled) {
-        return false;
-    }
 
     GGML_TENSOR_BINARY_OP_LOCALS;
     const int type = wmma_type_id(src0->type);
@@ -991,10 +984,6 @@ bool ggml_cuda_mul_mat_wmma(
         const ggml_cuda_mm_fusion_args_host * fusion) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     if (!GGML_CUDA_CC_IS_GFX1151(cc)) {
-        return false;
-    }
-    static const int disabled = [] { const char * s = getenv("GGML_CUDA_DENSE_WMMA"); return s && atoi(s) == 0 ? 1 : 0; }();
-    if (disabled) {
         return false;
     }
 
@@ -1119,10 +1108,6 @@ bool ggml_cuda_should_fuse_mul_mat_wmma(
         return false;
     }
     if (up->op == GGML_OP_MUL_MAT_ID) {
-        static const int disabled = [] { const char * s = getenv("GGML_CUDA_MMID_WMMA"); return s && atoi(s) == 0 ? 1 : 0; }();
-        if (disabled) {
-            return false;
-        }
         const ggml_tensor * ids = up->src[2];
         if (!ids || ids->type != GGML_TYPE_I32 || ids->nb[0] != sizeof(int32_t) ||
             y->ne[3] != 1 || x_up->ne[2] > 0xFFFF ||
@@ -1137,10 +1122,6 @@ bool ggml_cuda_should_fuse_mul_mat_wmma(
         }
         return y->ne[2] * ids->ne[0] >= 8 * x_up->ne[2];
     } else {
-        static const int disabled = [] { const char * s = getenv("GGML_CUDA_DENSE_WMMA"); return s && atoi(s) == 0 ? 1 : 0; }();
-        if (disabled) {
-            return false;
-        }
         if (x_up->ne[2] != 1 || x_up->ne[3] != 1 || y->ne[2] != 1 || y->ne[3] != 1 || y->ne[1] < 64) {
             return false;
         }
