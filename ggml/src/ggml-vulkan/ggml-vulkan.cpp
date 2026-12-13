@@ -14781,7 +14781,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         // the state this GATED_DELTA_NET writes into the recurrent cache is a write like any other
         if (!need_sync && ctx->fused_gdn_cache &&
-            (overlaps_unsynced(ctx->fused_gdn_cache, ctx->unsynced_nodes_read) || overlaps_unsynced(ctx->fused_gdn_cache, ctx->unsynced_nodes_written))) {
+            (ggml_vk_overlaps_unsynced(ctx->fused_gdn_cache, ctx->unsynced_nodes_read) || ggml_vk_overlaps_unsynced(ctx->fused_gdn_cache, ctx->unsynced_nodes_written))) {
             need_sync = true;
         }
 
