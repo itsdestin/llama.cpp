@@ -4165,6 +4165,93 @@ struct test_norm_scale : public test_case {
     }
 };
 
+// A fused chain must give the same bits as the same ops run one by one: fusion is meant to be invisible,
+// and some models amplify one ulp of rounding noise (Qwen4's KLD moved from 0 to 0.017 from a single fused
+// RMS_NORM + SCALE). The graph computes each chain twice. The second copy has an identity GET_ROWS in the
+// middle, which no backend fuses through, so its ops run separately. The output is
+// fused + (fused - separate) * 1e6: the CPU reference computes exactly `fused`, so the test fails if the
+// backend's two results differ by even one ulp.
+struct test_fusion_bit_exact : public test_case {
+    enum kind_t {
+        GDN_L2_NORM,   // RMS_NORM + SCALE: the q/k norm of gated delta net layers (build_gdn_l2_norm), on a strided view
+        NORM_MUL_ROPE, // RMS_NORM + MUL + ROPE (imrope) of the attention layers
+    };
+    const kind_t kind;
+    const int64_t head_dim;
+    const int64_t n_heads;
+    const int64_t n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR4(kind, head_dim, n_heads, n_tokens);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return kind == GDN_L2_NORM ? "FUSION_EXACT_NORM_SCALE" : "FUSION_EXACT_NORM_MUL_ROPE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_fusion_bit_exact(kind_t kind, int64_t head_dim, int64_t n_heads, int64_t n_tokens)
+        : kind(kind), head_dim(head_dim), n_heads(n_heads), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // returns x unchanged, but as the result of an op that the backends don't fuse through
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_heads, n_tokens);
+        ggml_set_name(ids, "ids");
+        auto barrier = [&](ggml_tensor * x) { return ggml_get_rows(ctx, x, ids); };
+
+        ggml_tensor * fused;
+        ggml_tensor * separate;
+        if (kind == GDN_L2_NORM) {
+            // q is a view into the wider conv output [q | k | v, n_tokens], as in the model
+            const int64_t channels = 3 * head_dim * n_heads;
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, n_tokens);
+            ggml_tensor * q = ggml_view_4d(ctx, a, head_dim, n_heads, n_tokens, 1, head_dim * sizeof(float), a->nb[1], a->nb[1] * n_tokens, 0);
+            const float eps = 1e-6f / head_dim;
+            const float c   = 1.0f / sqrtf((float) head_dim);
+            fused    = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps), c);
+            separate = ggml_scale(ctx, barrier(ggml_rms_norm(ctx, q, eps)), c);
+        } else {
+            ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_heads, n_tokens);
+            ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+            ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_tokens);
+            ggml_set_name(pos, "pos");
+            const int n_dims = (int) head_dim / 4;
+            int sections[4] = { n_dims / 6 + 1, n_dims / 6 + 1, n_dims / 2 - 2 * (n_dims / 6 + 1), 0 };
+            auto rope = [&](ggml_tensor * x) {
+                return ggml_rope_multi(ctx, x, pos, nullptr, n_dims, sections, GGML_ROPE_TYPE_IMROPE, 0, 1e7f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            };
+            fused    = rope(ggml_mul(ctx, ggml_rms_norm(ctx, a, 1e-6f), w));
+            separate = rope(barrier(ggml_mul(ctx, ggml_rms_norm(ctx, a, 1e-6f), w)));
+        }
+        ggml_tensor * out = ggml_add(ctx, fused, ggml_scale(ctx, ggml_sub(ctx, fused, separate), 1e6f));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "ids") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = i % n_heads; // row i of every token: the identity
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "pos") == 0) {
+                // positions of a few hundred tokens, so the rope angles reach a few hundred radians as in real use
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = 100 + rand() % 512;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_RMS_NORM
 struct test_rms_norm : public test_case {
     const ggml_type type;
@@ -14598,6 +14685,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
     test_cases.emplace_back(new test_silu_back());
     test_cases.emplace_back(new test_sigmoid_back());
+
+    for (int64_t n_tokens : { 1, 4, 33 }) {
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::GDN_L2_NORM, 128, 16, n_tokens));
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::NORM_MUL_ROPE, 256, 16, n_tokens));
+    }
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
