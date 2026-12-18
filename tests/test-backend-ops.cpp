@@ -15168,6 +15168,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // bf16 weights x f32 prompt batches: tile edges (m, n not tile multiples), K tails that break vector alignment,
+    // and batched/broadcast operands. WHY: devices without bf16 matrix cores widen bf16 to f16 for the matrix cores;
+    // this pins that path (and the scalar one elsewhere) on shapes where aligned and unaligned loads differ.
+    for (int64_t k : {250, 256, 2050}) {
+        for (int64_t n : {33, 130, 512}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 260, n, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512, n, k, {3, 2}, {1, 1}));
+        }
+    }
+    for (int64_t n : {33, 130}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 8, 2, false, 130, n, 258));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_BF16, GGML_TYPE_F32, 16, 4, true,  260, n, 512));
+    }
+
     for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F8_E4M3}) {
         for (int64_t n : {1, 9}) {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 4, 2, false, 32, n, 32, 0, false, true, 3));
@@ -17571,6 +17585,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // LoRA at prefill: B is [rank, n_out], so K = rank
     for (int64_t k : {16, 32, 48, 64}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 2048, 512, k, {1, 1}, {1, 1}));
+    }
+
+    // bf16 / f16 dense weights at prompt batch sizes (e.g. the bf16 projections of Qwen4-35B-A3B at 512 tokens).
+    // WHY: devices that lack bf16 matrix-core support take a different matmul path than f16, so the pair is timed side by side
+    for (ggml_type type_a : {GGML_TYPE_BF16, GGML_TYPE_F16}) {
+        for (int64_t n : {128, 512, 2048}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 8192, n, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
+        }
     }
 
     // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches
