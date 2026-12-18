@@ -17942,6 +17942,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 160, 6, false, 1536, bs, 5120));   // DeepSeek-V2-like
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8, 2, false, 14336, bs, 4096));    // Mixtral-like
     }
+    // WHY: dense Q8_0 prompt-batch shapes of Qwen3.5/4-35B-A3B (4-stream hyper-connection mixers, shared expert, output
+    // projections). Each is a wide-M, short-K or narrow-M, long-K matmul at n = 512 tokens that stays far below the
+    // throughput of the big FFN matmul (12288 x 2048), so they are the reference shapes for judging tile/split-K choice.
+    for (int64_t n : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192,  n,  256, {1, 1}, {1, 1})); // HC up
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  260,  n, 8192, {1, 1}, {1, 1})); // HC down
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  512,  n, 2048, {1, 1}, {1, 1})); // shared expert
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048,  n,  512, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048,  n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192,  n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1})); // big FFN reference
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 64, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
 
