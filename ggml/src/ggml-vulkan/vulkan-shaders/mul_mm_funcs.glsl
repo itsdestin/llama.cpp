@@ -56,7 +56,7 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
     if (ALIGNED != 0) {
         const uint idx = pos_a + col * p.stride_a / LOAD_VEC_A + row;
         const uint k_pair = row * LOAD_VEC_A / 2;
-        FLOAT_TYPEV4 aa = FLOAT_TYPEV4(TO_FLOAT_TYPE(data_a[idx]));
+        FLOAT_TYPEV4 aa = FLOAT_TYPEV4(TO_FLOAT_TYPE_A(data_a[idx]));
         store_a(col, k_pair,     aa.xy);
         store_a(col, k_pair + 1, aa.zw);
         return;
@@ -64,10 +64,10 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 #endif
     const uint idx = pos_a + col * p.stride_a + row * 2;
     if (idx_m < p.M && block + row * 2 + 1 < end_k) {
-        store_a(col, row, FLOAT_TYPEV2(TO_FLOAT_TYPE(data_a_scalar[idx]),
-                                       TO_FLOAT_TYPE(data_a_scalar[idx + 1])));
+        store_a(col, row, FLOAT_TYPEV2(TO_FLOAT_TYPE_A(data_a_scalar[idx]),
+                                       TO_FLOAT_TYPE_A(data_a_scalar[idx + 1])));
     } else if (idx_m < p.M && block + row * 2 < end_k) {
-        store_a(col, row, FLOAT_TYPEV2(TO_FLOAT_TYPE(data_a_scalar[idx]), 0.0f));
+        store_a(col, row, FLOAT_TYPEV2(TO_FLOAT_TYPE_A(data_a_scalar[idx]), 0.0f));
     } else {
         store_a(col, row, FLOAT_TYPEV2(0.0f));
     }

@@ -13,7 +13,9 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #endif
 
-#if defined(DATA_A_BF16) && defined(COOPMAT)
+// WHY: only the true bf16 coopmat shader (bf16 A and bf16 B) needs the bfloat16 extension. The bf16-weight shader that
+// widens to f16 for the matrix cores has f32 activations and must also build with a glslc that has no bf16 support.
+#if defined(DATA_A_BF16) && defined(DATA_B_BF16) && defined(COOPMAT)
 #extension GL_EXT_bfloat16 : enable
 #endif
 
@@ -76,6 +78,11 @@ uint mm_load_vec_a() {
 
 #if !defined(TO_FLOAT_TYPE)
 #define TO_FLOAT_TYPE FLOAT_TYPE
+#endif
+// WHY: A and B convert independently. The bf16-weight shader that stages f16 for the matrix cores widens A with
+// bf16_to_fp32 but reads B as a plain f32 value, so one shared macro cannot serve both.
+#if !defined(TO_FLOAT_TYPE_A)
+#define TO_FLOAT_TYPE_A TO_FLOAT_TYPE
 #endif
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;

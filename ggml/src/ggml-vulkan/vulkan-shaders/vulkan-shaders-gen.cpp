@@ -613,6 +613,13 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
         }
     }
 
+    // bf16 weights x f32 activations for matrix-core (coopmat1) devices that have no bf16 matrix-core support:
+    // widen the bf16 weights to f16 while staging them in shared memory, exactly as the f32-weight shader does,
+    // and accumulate in f32. WHY: the only other route on such devices is the scalar fp32 shader, which is 2-4x slower.
+    if (coopmat && !coopmat2 && !f16acc && !dot2) {
+        string_to_spv(shader_name + "_bf16_f32", source_name, merge_maps(merge_maps(base_dict, float_type_dict_f16), {{"TO_FLOAT_TYPE_A", "bf16_to_fp32"}, {"DATA_A_BF16", "1"}, {"LOAD_VEC_A", "4"}, {"LOAD_VEC_B", load_vec}, {"B_TYPE", aligned_b_type_f32}, {"B_TYPE_SCALAR", "float"}, {"B_TYPEV4", "vec4"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
+    }
+
     for (const auto& tname : type_names) {
         if (tname == "bf16") {
             continue;

@@ -3230,6 +3230,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create({GGML_TYPE_BF16, GGML_TYPE_BF16, false, false}, tc_mm, "matmul_bf16", matmul_bf16_cm1_len, matmul_bf16_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
         }
 #endif
+        // bf16 weights on matrix-core devices without bf16 matrix cores: widen to f16 in shared memory, f32 accumulate.
+        // WHY: the alternative is the scalar fp32 fallback below, 2-4x slower than the f16 matrix-core path.
+        // WHY opt-in: f16 holds |w| up to 65504 but bf16 reaches 3e38, and test-backend-ops (wide_range cases) requires bf16 weights
+        // beyond the f16 range to stay correct, so this faster path cannot be the default. Normal LLM weights are far inside f16's range.
+        if (device->coopmat_acc_f32_support && !device->coopmat_bf16_support && getenv("GGML_VK_BF16_AS_F16") != nullptr) {
+            cm1_create({GGML_TYPE_BF16, GGML_TYPE_F32, false, false}, tc_mm, "matmul_bf16_f32", matmul_bf16_f32_cm1_len, matmul_bf16_f32_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+        }
         for (const auto type : non_lut_quant_types) {
             if (device->coopmat_acc_f16_support) {
                 cm1_create_quant({type, GGML_TYPE_F32, false, true},  tc_mmq, "matmul_quant_f32_f16acc", matmul_quant_f32_f16acc_cm1_len, matmul_quant_f32_f16acc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
@@ -3305,6 +3312,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (device->coopmat_acc_f32_support) {
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, true, false}, tc_mm, "matmul_id_subgroup_f16",     matmul_id_subgroup_f16_cm1_len,     matmul_id_subgroup_f16_cm1_data,     sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F32, true, false}, tc_mm, "matmul_id_subgroup_f16_f32", matmul_id_subgroup_f16_f32_cm1_len, matmul_id_subgroup_f16_f32_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
+        }
+        // MoE counterpart of the bf16 -> f16 widening path above (same shader family, MUL_MAT_ID subgroup variant).
+        // WHY opt-in: f16 holds |w| up to 65504 but bf16 reaches 3e38, and test-backend-ops (wide_range cases) requires bf16 weights
+        // beyond the f16 range to stay correct, so this faster path cannot be the default. Normal LLM weights are far inside f16's range.
+        if (device->coopmat_acc_f32_support && !device->coopmat_bf16_support && getenv("GGML_VK_BF16_AS_F16") != nullptr) {
+            cm1_create({GGML_TYPE_BF16, GGML_TYPE_F32, true, false}, tc_mm, "matmul_id_subgroup_bf16_f32", matmul_id_subgroup_bf16_f32_cm1_len, matmul_id_subgroup_bf16_f32_cm1_data, sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
         }
 #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
         if (device->coopmat_bf16_support) {
@@ -7834,7 +7847,9 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     uint32_t stride_batch_y = (qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1);
 
     // The aligned F16 coopmat1 shader indexes each batch in vectors of up to eight elements.
-    const bool f16_cm1 = ctx->device->coopmat_support && !ctx->device->coopmat2 && mmp_type_a == GGML_TYPE_F16;
+    // WHY: the bf16 -> f16 widening shader (bf16 A, f32 B, coopmat1) stages 8-wide f32 activations exactly like the f16 one.
+    const bool f16_cm1 = ctx->device->coopmat_support && !ctx->device->coopmat2 &&
+        (mmp_type_a == GGML_TYPE_F16 || (mmp_type_a == GGML_TYPE_BF16 && mmp_type_b == GGML_TYPE_F32));
     const bool batch_aligned = !f16_cm1 ||
         ((ne02*ne03 == 1 || stride_batch_x % matmul_fp16_vector_width == 0) &&
          (ne12*ne13 == 1 || stride_batch_y % matmul_fp16_vector_width == 0));
