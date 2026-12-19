@@ -4859,6 +4859,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_mul_multi_add_f32,      "mul_multi_add_f32",      mul_multi_add_f32_len, mul_multi_add_f32_data, "main", 3, sizeof(vk_op_mul_multi_add_push_constants), {256, 1, 1}, { 256 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
@@ -9445,6 +9446,34 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     init_pushconst_tensor_offsets(ctx, pc, x, weights, nullptr, nullptr, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+// MUL(x, w) + the sum of its n_expert row views, in one pass (see mul_multi_add.comp and ggml_vk_can_fuse_mul_multi_add)
+static void ggml_vk_mul_multi_add(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * mul, ggml_tensor * dst) {
+    VK_LOG_DEBUG("ggml_vk_mul_multi_add(" << mul << ", " << dst << ")");
+
+    const ggml_tensor * x = mul->src[0];
+    const ggml_tensor * w = mul->src[1];
+
+    vk_pipeline pipeline = ctx->device->pipeline_mul_multi_add_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,   true);
+    const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w,   true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    vk_op_mul_multi_add_push_constants pc = {
+        (uint32_t)x->ne[0], (uint32_t)x->ne[2], (uint32_t)x->ne[1],
+        ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2),
+        ggml_vk_nb_elem(w, 1), ggml_vk_nb_elem(w, 2),
+        ggml_vk_nb_elem(dst, 0), ggml_vk_nb_elem(dst, 1),
+        0, 0, 0,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, x, w, nullptr, nullptr, dst);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { (uint32_t)x->ne[0], (uint32_t)x->ne[2], 1 });
 }
 
 void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in) {
@@ -16267,7 +16296,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL:
-        if (ctx->num_additional_fused_ops && !ctx->epilogue) {
+        if (ctx->fused_mul_multi_add) {
+            ggml_vk_mul_multi_add(ctx, compute_ctx, node, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+        } else if (ctx->num_additional_fused_ops && !ctx->epilogue) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_mul(ctx, compute_ctx, src0, src1, node);
@@ -17646,6 +17677,87 @@ bool ggml_vk_can_fuse_hc_post_sigmoid_gate(const struct ggml_cgraph * cgraph, in
            ggml_are_same_shape(sigmoid->src[0], scale_out);
 }
 
+// Weighted sum over the experts of a mixture-of-experts layer, in the form llm_graph_context::build_moe_ffn emits it:
+//
+//   w   = MUL(x [n_embd, k, n_tokens], weights [1, k, n_tokens])
+//   s_j = VIEW(w, expert j)                                     (j = 0 .. k-1)
+//   sum = ((s_0 + s_1) + s_2) + ... + s_(k-1)                   (k - 1 ADDs)
+//
+// Returns the number of nodes that make up the pattern when it starts at node_idx (the MUL, the views and the
+// ADDs, which must be consecutive but may be interleaved), or 0. Fusing them skips writing and re-reading w.
+// At a few tokens MUL_MAT_ID + MUL is already fused into the mat-vec kernel, so the MUL is left to it.
+static const int MUL_MULTI_ADD_MAX_EXPERTS = 10; // 2 * 10 nodes must fit the elementwise flags of the fusion loop (at least 31)
+
+static int ggml_vk_can_fuse_mul_multi_add(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ctx->device->disable_fusion || node_idx + 3 > cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    if (mul->op != GGML_OP_MUL) {
+        return 0;
+    }
+    const ggml_tensor * x = mul->src[0];
+    const ggml_tensor * w = mul->src[1];
+    const int64_t n_embd = mul->ne[0], k = mul->ne[1], n_tokens = mul->ne[2];
+    if (k < 2 || k > MUL_MULTI_ADD_MAX_EXPERTS || mul->ne[3] != 1 ||
+        x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(x, mul) ||
+        w->ne[0] != 1 || w->ne[1] != k || w->ne[2] != n_tokens || w->ne[3] != 1 ||
+        x->nb[0] != sizeof(float)) {
+        return 0;
+    }
+    if (x->op == GGML_OP_MUL_MAT_ID && ggml_vk_use_mul_mat_vec_id(x)) {
+        return 0;
+    }
+    // the product tensor is only read by the k row views and is not a graph output
+    if ((mul->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, node_idx) != k) {
+        return 0;
+    }
+
+    const ggml_tensor * views[MUL_MULTI_ADD_MAX_EXPERTS] = {};
+    int n_views = 0;
+    int n_adds  = 0;
+    int j = node_idx + 1;
+    const ggml_tensor * acc = nullptr;
+    while ((n_views < k || n_adds < k - 1) && j < cgraph->n_nodes) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (node->op == GGML_OP_VIEW && node->view_src == mul) {
+            // row j of the expert axis: [n_embd, n_tokens], one token per w->nb[2]
+            const int64_t idx = node->view_offs / mul->nb[1];
+            if (node->view_offs % mul->nb[1] != 0 || idx >= k || views[idx] != nullptr ||
+                node->ne[0] != n_embd || node->ne[1] != n_tokens || node->ne[2] != 1 || node->ne[3] != 1 ||
+                node->nb[0] != sizeof(float) || node->nb[1] != mul->nb[2] ||
+                (node->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, j) != 1) {
+                return 0;
+            }
+            views[idx] = node;
+            n_views++;
+        } else if (node->op == GGML_OP_ADD) {
+            // the sum must run in expert order: (s_0 + s_1), then + s_2, ...
+            const ggml_tensor * a = n_adds == 0 ? views[0] : acc;
+            const ggml_tensor * b = views[n_adds + 1];
+            if (a == nullptr || b == nullptr ||
+                !((node->src[0] == a && node->src[1] == b) || (node->src[0] == b && node->src[1] == a)) ||
+                node->type != GGML_TYPE_F32 || node->nb[0] != sizeof(float) ||
+                node->ne[0] != n_embd || node->ne[1] != n_tokens || node->ne[2] != 1 || node->ne[3] != 1) {
+                return 0;
+            }
+            n_adds++;
+            acc = node;
+            if (n_adds < k - 1 && ((node->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, j) != 1)) {
+                return 0;
+            }
+        } else {
+            return 0;
+        }
+        j++;
+    }
+    if (n_views != k || n_adds != k - 1 || acc != cgraph->nodes[j - 1]) {
+        return 0;
+    }
+    return j - node_idx;
+}
+
 bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
@@ -18789,6 +18901,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_mul_multi_add = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_moe = VK_MOE_NONE;
         ctx->fused_gdn_cache = nullptr;
@@ -18799,11 +18912,21 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             vk_moe_down_sum moe_ds;
             const int moe_n = ggml_vk_moe_pattern(cgraph, i, moe, moe_ds);
             const bool moe_ok = moe_n > 0 && ggml_vk_moe_tensors_ok(ctx, cgraph, i, moe_n, moe, moe_ds);
+            // The expert-weighted sum (MUL + the ADD chain over its views) is matched before the epilogue: the MUL is an
+            // epilogue anchor, but the pattern's ADDs do not read the MUL directly. WHY !moe_ok: upstream's decode-size
+            // MoE kernels (<= 8 tokens) take the whole down + sum chain; ours covers the batch sizes they do not.
+            const int mul_multi_add_len = moe_ok ? 0 : ggml_vk_can_fuse_mul_multi_add(ctx, cgraph, i);
             // Generated epilogues take precedence over the hand-written fusions they overlap with, except the MoE kernels.
             // An epilogue on the first expert mat-vec would take the chain that the MoE kernel fuses as a whole.
-            const bool fused_epilogue = !moe_ok && ggml_vk_fuse_epilogue(ctx, cgraph, i);
-            uint32_t num_adds = fused_epilogue ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
-            if (fused_epilogue) {
+            const bool fused_epilogue = !moe_ok && !mul_multi_add_len && ggml_vk_fuse_epilogue(ctx, cgraph, i);
+            uint32_t num_adds = (fused_epilogue || mul_multi_add_len) ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
+            if (mul_multi_add_len) {
+                ctx->num_additional_fused_ops = mul_multi_add_len - 1;
+                ctx->fused_mul_multi_add = true;
+                fusion_string = "MUL_MULTI_ADD";
+                // the shader reads the products' sources while it writes the sum: nothing may overlap
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (fused_epilogue) {
                 const vk_epilogue & epilogue = *ctx->epilogue;
                 fusion_string = (vk_perf_logger_enabled || ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) ?
                                 ggml_vk_codegen_name(cgraph->nodes[i], epilogue) : "EPILOGUE";
@@ -19071,6 +19194,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_mul_multi_add = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 ctx->fused_moe = VK_MOE_NONE;
                 fusion_string = nullptr;
@@ -19344,6 +19468,31 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return keep_pattern(pattern);
         };
 
+        // MUL by the expert weights + the row views and ADD chain that sum the experts: one fused op, so the
+        // nodes stay together and in order. The fused op reads the MUL's sources when the last ADD would
+        // have run, so keep them alive until then (the allocator must not hand their memory to the result).
+        if (const int mma_len = ggml_vk_can_fuse_mul_multi_add(ctx, graph, first_unused)) {
+            bool free_nodes = true;
+            for (int k = 0; k < mma_len; ++k) {
+                free_nodes = free_nodes && !used[first_unused + k];
+            }
+            if (free_nodes) {
+                const ggml_tensor * mul = graph->nodes[first_unused];
+                for (int s = 0; s < 2; ++s) {
+                    params->add_alloc_dep(params->user_data, mul->src[s], graph->nodes[first_unused + mma_len - 1]);
+                }
+                for (int k = 0; k < mma_len; ++k) {
+                    new_order.push_back(graph->nodes[first_unused + k]);
+                    used_node_set.insert(graph->nodes[first_unused + k]);
+                    used[first_unused + k] = true;
+                }
+                while (first_unused < graph->n_nodes && used[first_unused]) {
+                    first_unused++;
+                }
+                continue;
+            }
+        }
+
         if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_EARLY_SOFTMAX_NORM, true))) {
             continue;
         }
@@ -19415,6 +19564,14 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             if (r.wait) {
                 return false;
             }
+            // A prompt-sized MUL_MAT_ID is not a mat-vec anchor, but the plan cannot tell from shapes alone and
+            // would take the expert-weights MUL as its epilogue. That MUL starts the expert-weighted sum, which
+            // is fused whole (see ggml_vk_can_fuse_mul_multi_add), so leave it for the next set.
+            for (int k : r.nodes) {
+                if (ggml_vk_can_fuse_mul_multi_add(ctx, graph, k)) {
+                    return true;
+                }
+            }
             for (int k : r.nodes) {
                 current_set.push_back(k);
                 used[k] = true;
@@ -19458,7 +19615,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
-                match_pattern(hc_post_sigmoid_gate_pattern, j)) {
+                match_pattern(hc_post_sigmoid_gate_pattern, j) ||
+                ggml_vk_can_fuse_mul_multi_add(ctx, graph, j)) {
                 continue;
             }
             bool ok = true;
