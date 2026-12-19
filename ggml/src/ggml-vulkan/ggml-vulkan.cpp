@@ -4515,8 +4515,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // Row-per-lane MUL_MAT_ID kernel for few rows per expert (see mul_mat_id_rows.comp).
     if (device->integer_dot_product && device->integer_dot_signed && device->mmid_rows_mode >= 0 &&
         (device->mmid_rows_mode > 0 || ggml_vk_mmid_rows_default_on(device))) {
-        const std::vector<uint32_t> spec = { mmid_rows_wg, device->mmid_rows_tile };
-        const std::array<uint32_t, 3> wg_denoms = { mmid_rows_wg, device->mmid_rows_tile, 1 };
+        const std::vector<uint32_t> spec = { mmid_rows_wg, device->mmid_rows_tile, getenv("GGML_VK_MMID_ABL") ? (uint32_t)atoi(getenv("GGML_VK_MMID_ABL")) : 0u, getenv("GGML_VK_MMID_KSPLIT") ? (uint32_t)atoi(getenv("GGML_VK_MMID_KSPLIT")) : 1u };
+        const std::array<uint32_t, 3> wg_denoms = { mmid_rows_wg / spec[3], device->mmid_rows_tile, 1 };
         const uint32_t mmid_rows_bindings = 5;
         ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q4_K], "mul_mat_id_rows_q4_k_q8_1", mul_mat_id_rows_q4_k_q8_1_len, mul_mat_id_rows_q4_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);
         ggml_vk_create_pipeline(device, device->pipeline_mmid_rows[GGML_TYPE_Q5_K], "mul_mat_id_rows_q5_k_q8_1", mul_mat_id_rows_q5_k_q8_1_len, mul_mat_id_rows_q5_k_q8_1_data, "main", mmid_rows_bindings, sizeof(vk_mat_mat_id_push_constants), wg_denoms, spec, 1, true);

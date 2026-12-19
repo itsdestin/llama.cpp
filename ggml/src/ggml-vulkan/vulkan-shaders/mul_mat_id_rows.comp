@@ -65,7 +65,11 @@ layout (push_constant) uniform parameter
 } p;
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 128;  // = weight rows per workgroup
-layout (constant_id = 1) const uint NC = 16;           // activation rows per tile (multiple of 4)
+layout (constant_id = 1) const uint NC = 16;
+layout (constant_id = 3) const uint KSPLIT = 1;  // lanes per weight row (K is split between them)
+layout (constant_id = 2) const uint ABL = 0;  // HACK ablation switch (temporary)           // activation rows per tile (multiple of 4)
+
+shared float red[(KSPLIT > 1 ? (KSPLIT - 1) * NC * (BLOCK_SIZE / KSPLIT) : 1)];
 
 // Start of each tile column's activation row, as a vector index into data_b. Workgroup-uniform.
 uint b_base[NC];
@@ -324,10 +328,13 @@ void main() {
         return;
     }
     const uint expert_idx = data_row_map[1 + 2 * tile_idx];
-    const uint nc = data_row_map[2 + 2 * tile_idx];          // valid activation rows in this tile
+    uint nc = data_row_map[2 + 2 * tile_idx];          // valid activation rows in this tile
+    if (ABL == 2) { nc = min(nc, 1u); }
     const uint row_begin = tile_idx * NC;
 
-    const uint row = gl_WorkGroupID.x * BLOCK_SIZE + gl_LocalInvocationID.x;
+    const uint ROWS = BLOCK_SIZE / KSPLIT;                    // weight rows per workgroup
+    const uint kh   = gl_LocalInvocationID.x / ROWS;          // which K slice this lane walks
+    const uint row = gl_WorkGroupID.x * ROWS + (gl_LocalInvocationID.x % ROWS);
     const bool row_ok = row < p.M;
     // lanes past the last row re-read the last row (result is discarded) so loads stay in bounds
     const uint row_ld = min(row, p.M - 1u);
@@ -353,18 +360,49 @@ void main() {
     }
 
     // Software pipeline: the next superblock is requested before the current one is consumed.
-    wblk cur = load_wblk(ib_row);
-    for (uint sb = 0; sb < nsb; sb++) {
-        wblk nxt = cur;
-        if (sb + 1 < nsb) {
-            nxt = load_wblk(ib_row + sb + 1);
+    // Lane slice kh takes superblocks kh, kh + KSPLIT, ...
+    if (kh < nsb) {
+        wblk cur = load_wblk(ib_row + kh);
+        for (uint sb = kh; sb < nsb; sb += KSPLIT) {
+            wblk nxt = cur;
+            if (sb + KSPLIT < nsb) {
+                nxt = load_wblk(ib_row + sb + KSPLIT);
+            }
+            [[dont_unroll]] for (uint g = 0; g < ITERS_PER_SB; g++) {
+                compute_iter(select_iter(cur, g), sb, g, nc, acc);
+            }
+            cur = nxt;
         }
-        [[dont_unroll]] for (uint g = 0; g < ITERS_PER_SB; g++) {
-            compute_iter(select_iter(cur, g), sb, g, nc, acc);
-        }
-        cur = nxt;
     }
 
+    if (KSPLIT > 1) {
+        // slices 1.. hand their partial sums to slice 0 through shared memory (one barrier, at the very end)
+        if (kh > 0u) {
+            [[unroll]] for (uint c = 0; c < NC; c++) {
+                red[((kh - 1u) * NC + c) * ROWS + (gl_LocalInvocationID.x % ROWS)] = acc[c];
+            }
+        }
+        barrier();
+        if (kh > 0u) {
+            return;
+        }
+        [[unroll]] for (uint k2 = 1; k2 < KSPLIT; k2++) {
+            [[unroll]] for (uint c = 0; c < NC; c++) {
+                acc[c] += red[((k2 - 1u) * NC + c) * ROWS + gl_LocalInvocationID.x];
+            }
+        }
+    }
+
+if (ABL == 1) {
+    if (row_ok) {
+        float sum = 0.0;
+        [[unroll]] for (uint c = 0; c < NC; c++) { sum += acc[c]; }
+        const uint rid_x = rid_packed[0] & 0xffffu;
+        const uint rid_y = rid_packed[0] >> 16;
+        data_d[rid_y * p.batch_stride_d + rid_x * p.stride_d + row] = sum;
+    }
+    return;
+}
     if (row_ok) {
         [[unroll]] for (uint c = 0; c < NC; c++) {
             if (c < nc) {
