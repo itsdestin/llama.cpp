@@ -4175,6 +4175,8 @@ struct test_fusion_bit_exact : public test_case {
     enum kind_t {
         GDN_L2_NORM,   // RMS_NORM + SCALE: the q/k norm of gated delta net layers (build_gdn_l2_norm), on a strided view
         NORM_MUL_ROPE, // RMS_NORM + MUL + ROPE (imrope) of the attention layers
+        MUL_MULTI_ADD, // the MoE weighted sum: MUL by the expert weights, then the ADD chain over the expert views
+                       // (head_dim = n_embd, n_heads = n_expert)
     };
     const kind_t kind;
     const int64_t head_dim;
@@ -4187,7 +4189,11 @@ struct test_fusion_bit_exact : public test_case {
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
-        return kind == GDN_L2_NORM ? "FUSION_EXACT_NORM_SCALE" : "FUSION_EXACT_NORM_MUL_ROPE";
+        switch (kind) {
+            case GDN_L2_NORM:   return "FUSION_EXACT_NORM_SCALE";
+            case NORM_MUL_ROPE: return "FUSION_EXACT_NORM_MUL_ROPE";
+            default:            return "FUSION_EXACT_MUL_MULTI_ADD";
+        }
     }
 
     bool run_whole_graph() override { return true; }
@@ -4212,6 +4218,24 @@ struct test_fusion_bit_exact : public test_case {
             const float c   = 1.0f / sqrtf((float) head_dim);
             fused    = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps), c);
             separate = ggml_scale(ctx, barrier(ggml_rms_norm(ctx, q, eps)), c);
+        } else if (kind == MUL_MULTI_ADD) {
+            // as build_moe_ffn: experts * weights, a view per expert, summed in expert order
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_heads, n_tokens);
+            ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_heads, n_tokens);
+            auto weighted_sum = [&](bool separate_ops) {
+                ggml_tensor * p = ggml_mul(ctx, x, w);
+                if (separate_ops) {
+                    p = barrier(p);
+                }
+                ggml_tensor * sum = nullptr;
+                for (int64_t j = 0; j < n_heads; ++j) {
+                    ggml_tensor * e = ggml_view_2d(ctx, p, head_dim, n_tokens, p->nb[2], j * p->nb[1]);
+                    sum = sum ? ggml_add(ctx, sum, e) : e;
+                }
+                return sum;
+            };
+            fused    = weighted_sum(false);
+            separate = weighted_sum(true);
         } else {
             ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_heads, n_tokens);
             ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
@@ -14716,6 +14740,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tokens : { 1, 4, 33 }) {
         test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::GDN_L2_NORM, 128, 16, n_tokens));
         test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::NORM_MUL_ROPE, 256, 16, n_tokens));
+    }
+    for (int64_t n_tokens : { 1, 5, 37, 512 }) {
+        for (int64_t n_expert : { 2, 3, 8, 10 }) {
+            test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::MUL_MULTI_ADD, 2048, n_expert, n_tokens));
+        }
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::MUL_MULTI_ADD, 100, 8, n_tokens)); // n_embd not a multiple of the block size
     }
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {

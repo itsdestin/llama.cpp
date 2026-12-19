@@ -1048,6 +1048,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_mul_multi_add_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
@@ -1464,6 +1465,8 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // MUL by the expert weights + the ADD chain that sums the experts, one op (ggml_vk_mul_multi_add)
+    bool fused_mul_multi_add {};
     // GATED_DELTA_NET whose state write goes straight to this recurrent-cache view (the CPY that
     // followed it is skipped, see ggml_vk_gdn_cache_cpy)
     const ggml_tensor * fused_gdn_cache {};
