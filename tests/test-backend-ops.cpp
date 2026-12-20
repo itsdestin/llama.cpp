@@ -4179,6 +4179,7 @@ struct test_fusion_bit_exact : public test_case {
                        // (head_dim = n_embd, n_heads = n_expert)
         CONV_CONCAT,   // causal conv of a recurrent layer: CONCAT(state, x^T), CPY of its tail into a cell, SSM_CONV + SILU
                        // (head_dim = conv width nc, n_heads = channels)
+        CONV_CONCAT_INPLACE, // the same, with the state being the cell it is written back to (as the recurrent cache does)
     };
     const kind_t kind;
     const int64_t head_dim;
@@ -4196,6 +4197,7 @@ struct test_fusion_bit_exact : public test_case {
             case GDN_L2_NORM:   return "FUSION_EXACT_NORM_SCALE";
             case NORM_MUL_ROPE: return "FUSION_EXACT_NORM_MUL_ROPE";
             case CONV_CONCAT:   return "FUSION_EXACT_CONV_CONCAT";
+            case CONV_CONCAT_INPLACE: return "FUSION_EXACT_CONV_CONCAT_INPLACE";
             default:            return "FUSION_EXACT_MUL_MULTI_ADD";
         }
     }
@@ -4207,7 +4209,7 @@ struct test_fusion_bit_exact : public test_case {
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // returns x unchanged, but as the result of an op that the backends don't fuse through
-        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_heads, kind == CONV_CONCAT ? n_seqs : n_tokens);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_heads, kind == CONV_CONCAT || kind == CONV_CONCAT_INPLACE ? n_seqs : n_tokens);
         ggml_set_name(ids, "ids");
         auto barrier = [&](ggml_tensor * x) { return ggml_get_rows(ctx, x, ids); };
 
@@ -4222,6 +4224,31 @@ struct test_fusion_bit_exact : public test_case {
             const float c   = 1.0f / sqrtf((float) head_dim);
             fused    = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps), c);
             separate = ggml_scale(ctx, barrier(ggml_rms_norm(ctx, q, eps)), c);
+        } else if (kind == CONV_CONCAT_INPLACE) {
+            // WHY: the real model reads the state from the recurrent cache cell and writes the new state to the same
+            // cell, so the op overwrites its own input; the other case never covers that. The cache row is copied
+            // per variant (an identical copy), so the fused and the separate graph start from the same state.
+            const int64_t nc = head_dim, nr = n_heads;
+            // cells are whole contiguous rows of the cache, `head` rows in, as build_conv_state_store lays them out
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * nr, n_seqs + 3);
+            ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nr, n_tokens, n_seqs);
+            ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, nr);
+            auto conv_step = [&](bool separate_ops) {
+                ggml_tensor * row   = ggml_dup(ctx, cache);
+                ggml_tensor * cell  = ggml_view_2d(ctx, row, (nc - 1) * nr, n_seqs, row->nb[1], 2 * row->nb[1]);
+                ggml_tensor * state = ggml_reshape_3d(ctx, cell, nc - 1, nr, n_seqs);
+                ggml_tensor * cat   = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
+                if (separate_ops) {
+                    cat = barrier(cat);
+                }
+                ggml_tensor * tail = ggml_view_3d(ctx, cat, nc - 1, nr, n_seqs, cat->nb[1], cat->nb[2], n_tokens * sizeof(float));
+                ggml_tensor * cp   = ggml_cpy(ctx, tail, cell);
+                ggml_tensor * conv = ggml_silu(ctx, ggml_ssm_conv(ctx, cat, w));
+                return ggml_concat(ctx, ggml_reshape_1d(ctx, conv, ggml_nelements(conv)),
+                                        ggml_reshape_1d(ctx, ggml_cont(ctx, cp), ggml_nelements(cp)), 0);
+            };
+            fused    = conv_step(false);
+            separate = conv_step(true);
         } else if (kind == CONV_CONCAT) {
             // as build_conv_state_at: the new state is the tail of CONCAT(state, x^T), copied into a cell that
             // sits at an unaligned offset inside a wider recurrent row
@@ -14775,11 +14802,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT, 4, 100, n_tokens)); // channels not a multiple of the block
     }
+    // WHY: the state overwritten in place (as the recurrent cache is), widths up to the fusion's limit of 9 and one past
+    // it (unfused), tokens below/at/above the 16-token tile and the conv width, channels on and off the 32-wide tile
+    for (int64_t nc : { 2, 4, 9, 10 }) {
+        for (int64_t n_tokens : { 1, 3, 8, 16, 17, 37, 512 }) {
+            for (int64_t n_seqs : { 1, 3 }) {
+                for (int64_t nr : { 33, 1024 }) {
+                    test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT_INPLACE, nc, nr, n_tokens, n_seqs));
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT_INPLACE, 4, 8192, 512, 2));
+    test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT, 9, 100, 17, 2));
+    test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT, 10, 100, 17, 2));
     for (int64_t n_tokens : { 1, 5, 37, 512 }) {
-        for (int64_t n_expert : { 2, 3, 8, 10 }) {
+        for (int64_t n_expert : { 2, 3, 8, 10, 11 }) {
             test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::MUL_MULTI_ADD, 2048, n_expert, n_tokens));
         }
         test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::MUL_MULTI_ADD, 100, 8, n_tokens)); // n_embd not a multiple of the block size
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::MUL_MULTI_ADD, 257, 8, n_tokens)); // one past a block
     }
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
