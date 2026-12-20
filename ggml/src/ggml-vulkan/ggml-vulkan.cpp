@@ -2257,9 +2257,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
 
     // some shaders have a minimum subgroup size
-    const uint32_t subgroup_size_8 = std::max(device->subgroup_size, 8u);
-    const uint32_t subgroup_size_16 = std::max(device->subgroup_size, 16u);
-    const uint32_t subgroup_size_32 = std::max(device->subgroup_size, 32u);
+    // DIAGNOSTIC (vk-densemm): GGML_VK_MM_WAVE32=1 builds the f16 coopmat matmul tiles for 32-wide subgroups (RADV reports 64 here).
+    const uint32_t mm_sg = getenv("GGML_VK_MM_WAVE32") ? 32u : device->subgroup_size;
+    const uint32_t subgroup_size_8 = std::max(mm_sg, 8u);
+    const uint32_t subgroup_size_16 = std::max(mm_sg, 16u);
+    const uint32_t subgroup_size_32 = std::max(mm_sg, 32u);
 
     // clamp WARP for l_/m_ warptiles so WM <= BM (breaks on subgroupSize > 64)
     const uint32_t mm_warp_8  = std::min(subgroup_size_8,  64u);
@@ -2310,8 +2312,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                 device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32;
     const uint32_t cm1_sg = cm1_use_wave32 ? 32 : device->subgroup_size;
     // wave32 magic bias: faster on RDNA3 with the AMD proprietary driver, slower with RADV and on RDNA4
-    const uint32_t cm1_magic_bias = cm1_sg != 32 ||
+    // DIAGNOSTIC (vk-densemm): GGML_VK_CM1_MAGIC=0/1 overrides the magic-bias choice (default on RADV: off).
+    uint32_t cm1_magic_bias = cm1_sg != 32 ||
         (device->architecture == AMD_RDNA3 && device->driver_id == vk::DriverId::eAmdProprietary);
+    if (const char * e = getenv("GGML_VK_CM1_MAGIC")) { cm1_magic_bias = atoi(e); }
 
     vk_pipeline wait_pipeline;
     CompileTask claimed_task {};
@@ -2391,7 +2395,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             return cm1_sg * (bm / std::min(cm1_sg, bm)) * (bn / 32);
         };
 
-        l_warptile_mmq_cm1_int = { cm1_bs(128, 128), 128, 128, 32, std::min(cm1_sg, 128u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
+        // DIAGNOSTIC (vk-densemm, not for upstream): GGML_VK_CM1_WM / GGML_VK_CM1_WN choose the per-wave output tile of the large
+        // 128x128 tile (default 32x32 = 512 threads). WHY: a 32x32 wave tile reloads 8 LDS fragments per 8 WMMAs; 64x64 halves that.
+        uint32_t l_wm = std::min(cm1_sg, 128u), l_wn = 32;
+        if (const char * e = getenv("GGML_VK_CM1_WM")) { l_wm = atoi(e); }
+        if (const char * e = getenv("GGML_VK_CM1_WN")) { l_wn = atoi(e); }
+        l_warptile_mmq_cm1_int = { cm1_sg * (128 / l_wm) * (128 / l_wn), 128, 128, 32, l_wm, l_wn, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         m_warptile_mmq_cm1_int = { cm1_bs( 64,  64),  64,  64, 32, std::min(cm1_sg,  64u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
         s_warptile_mmq_cm1_int = { cm1_bs( 32,  32),  32,  32, 32, std::min(cm1_sg,  32u), 32, 2, itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias };
 
@@ -2444,6 +2453,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             m_warptile_mmq = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
         }
 
+        // DIAGNOSTIC (vk-densemm): GGML_VK_F16_TILE="BLOCK,WM,WN" overrides the large f16/quant coopmat tile (BM=BN=128).
+        if (const char * e = getenv("GGML_VK_F16_TILE")) {
+            unsigned bs = 0, wm = 0, wn = 0;
+            if (sscanf(e, "%u,%u,%u", &bs, &wm, &wn) == 3) { l_warptile_mmq[0] = bs; l_warptile_mmq[4] = wm; l_warptile_mmq[5] = wn; }
+        }
         l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
         m_mmq_wg_denoms = m_wg_denoms = { 64,  64, 1 };
         s_mmq_wg_denoms = s_wg_denoms = { 32,  32, 1 };
@@ -3170,7 +3184,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         spec_fn_t cm1_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); };
 
         // Intel coopmat1 pins each pipeline's required subgroup size to its warptile WARP element.
-        const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL;
+        // DIAGNOSTIC (vk-densemm): GGML_VK_MM_WAVE32 also pins the coopmat matmul pipelines to a 32-wide subgroup (the first try only changed
+        // the tile constants while RADV still ran wave64, which gave WRONG results: caught by test-backend-ops).
+        const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL || getenv("GGML_VK_MM_WAVE32") != nullptr;
 
         // Intel coopmat1 uses a dedicated large-tile config for quant matmul_id.
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
@@ -7158,7 +7174,7 @@ void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<vk_stagi
 static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k, const vk_pipeline& pipeline, bool narrow_n) {
     VK_LOG_DEBUG("ggml_vk_guess_split_k(" << m << ", " << n << ", " << k << ", " << disable_split_k << ")");
 
-    if (disable_split_k) {
+    if (disable_split_k || getenv("GGML_VK_NOSPLITK")) {   // DIAGNOSTIC (vk-densemm): env switch
         return 1;
     }
 
@@ -7388,6 +7404,7 @@ static bool ggml_vk_src1_prec_allows_q8(const ggml_tensor * dst) {
 }
 
 static bool ggml_vk_prec_allows_f16acc(ggml_prec prec) {
+    if (getenv("GGML_VK_FORCE_F32ACC")) { return false; }   // DIAGNOSTIC (vk-densemm): keep f32 accumulation in the f16 coopmat matmuls
     switch (prec) {
         case GGML_PREC_F32:
         case GGML_PREC_BF16:
@@ -7796,7 +7813,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
-    const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
+    // DIAGNOSTIC (vk-densemm): GGML_VK_DENSE_NOQ8 sends dense matmuls to the f16 coopmat dequant kernel instead of the int8 cm1 kernel.
+    const bool can_quantize_y = !getenv("GGML_VK_DENSE_NOQ8") && (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
     const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
