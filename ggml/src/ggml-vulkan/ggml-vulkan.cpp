@@ -5111,6 +5111,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
 
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_concat_f32,      "ssm_conv_concat_f32",      ssm_conv_concat_f32_len, ssm_conv_concat_f32_data, "main", 5, sizeof(vk_op_ssm_conv_concat_push_constants), {32, 16, 1}, {32, 16, 0}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_concat_silu_f32, "ssm_conv_concat_silu_f32", ssm_conv_concat_f32_len, ssm_conv_concat_f32_data, "main", 5, sizeof(vk_op_ssm_conv_concat_push_constants), {32, 16, 1}, {32, 16, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
     // The MoE kernels (mul_mat_vec_moe.comp) are created on demand, see ggml_vk_moe_vec_pipeline.
@@ -9446,6 +9448,53 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     init_pushconst_tensor_offsets(ctx, pc, x, weights, nullptr, nullptr, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+struct vk_ssm_conv_concat_match {
+    int len = 0;        // nodes from the CONCAT to the last fused node
+    int cpy_off = -1;   // offsets from the CONCAT
+    int conv_off = -1;
+    int silu_off = -1;
+};
+
+static vk_ssm_conv_concat_match ggml_vk_match_ssm_conv_concat(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, bool allow_gaps);
+
+// CONCAT(state, x^T) + CPY of its tail + SSM_CONV (+ SILU) in one pass (see ssm_conv_concat.comp and ggml_vk_match_ssm_conv_concat)
+static void ggml_vk_ssm_conv_concat(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx,
+                                    int cpy_off, int conv_off, int silu_off) {
+    const ggml_tensor * cat  = cgraph->nodes[node_idx];
+    const ggml_tensor * cell = cgraph->nodes[node_idx + cpy_off];
+    const ggml_tensor * conv = cgraph->nodes[node_idx + conv_off];
+    ggml_tensor * dst = cgraph->nodes[node_idx + (silu_off >= 0 ? silu_off : conv_off)];
+    VK_LOG_DEBUG("ggml_vk_ssm_conv_concat(" << cat << ", " << dst << ")");
+
+    const ggml_tensor * state = cat->src[0];
+    const ggml_tensor * xt    = cat->src[1];
+    const ggml_tensor * w     = conv->src[1];
+
+    vk_pipeline pipeline = silu_off >= 0 ? ctx->device->pipeline_ssm_conv_concat_silu_f32 : ctx->device->pipeline_ssm_conv_concat_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer s_buf    = ggml_vk_tensor_subbuffer(ctx, state, true);
+    const vk_subbuffer x_buf    = ggml_vk_tensor_subbuffer(ctx, xt,    true);
+    const vk_subbuffer w_buf    = ggml_vk_tensor_subbuffer(ctx, w,     true);
+    const vk_subbuffer cell_buf = ggml_vk_tensor_subbuffer(ctx, cell,  true);
+    const vk_subbuffer d_buf    = ggml_vk_tensor_subbuffer(ctx, dst,   true);
+
+    vk_op_ssm_conv_concat_push_constants pc = {
+        ggml_vk_nb_elem(state, 1), ggml_vk_nb_elem(state, 2),
+        ggml_vk_nb_elem(xt, 0), ggml_vk_nb_elem(xt, 1), ggml_vk_nb_elem(xt, 2),
+        ggml_vk_nb_elem(w, 1),
+        ggml_vk_nb_elem(cell, 1),
+        ggml_vk_nb_elem(dst, 1), ggml_vk_nb_elem(dst, 2),
+        (uint32_t)w->ne[0], (uint32_t)conv->ne[0], (uint32_t)conv->ne[1], (uint32_t)conv->ne[2],
+        0, 0, 0, 0, 0,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, state, xt, w, cell, dst);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { s_buf, x_buf, w_buf, cell_buf, d_buf }, pc, { (uint32_t)conv->ne[0], (uint32_t)conv->ne[1], (uint32_t)conv->ne[2] });
 }
 
 // MUL(x, w) + the sum of its n_expert row views, in one pass (see mul_multi_add.comp and ggml_vk_can_fuse_mul_multi_add)
@@ -16314,7 +16363,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_CONCAT:
-        ggml_vk_concat(ctx, compute_ctx, src0, src1, node);
+        if (ctx->fused_ssm_conv_concat) {
+            const vk_ssm_conv_concat_match m = ggml_vk_match_ssm_conv_concat(ctx, cgraph, node_idx, false);
+            ggml_vk_ssm_conv_concat(ctx, compute_ctx, cgraph, node_idx, m.cpy_off, m.conv_off, m.silu_off);
+        } else {
+            ggml_vk_concat(ctx, compute_ctx, src0, src1, node);
+        }
 
         break;
     case GGML_OP_UPSCALE:
@@ -17677,6 +17731,93 @@ bool ggml_vk_can_fuse_hc_post_sigmoid_gate(const struct ggml_cgraph * cgraph, in
            ggml_are_same_shape(sigmoid->src[0], scale_out);
 }
 
+// The causal-conv step of a recurrent layer, in the form build_conv_state_at / build_conv_state_store emit it:
+//
+//   cat  = CONCAT(state [nc-1, nr, n_s], x^T [n_t, nr, n_s])           (dim 0)
+//   CPY(VIEW(cat, the last nc-1 columns) -> the recurrent cell)        (the new state)
+//   conv = SSM_CONV(cat, w [nc, nr]) [+ UNARY SILU]
+//
+// One op does all of it without writing and re-reading `cat`. The nodes must be consecutive apart from views.
+// With allow_gaps the pattern may be spread over the graph, with unrelated nodes between its nodes (the order the
+// graph is built in); the caller then moves its nodes together. Without it they must already be consecutive apart
+// from views, which is what the fused op needs at run time. The offsets are from the CONCAT.
+static vk_ssm_conv_concat_match ggml_vk_match_ssm_conv_concat(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, bool allow_gaps) {
+    vk_ssm_conv_concat_match m;
+    if (ctx->device->disable_fusion || !ctx->device->pipeline_ssm_conv_concat_f32) {
+        return m;
+    }
+    const ggml_tensor * cat = cgraph->nodes[node_idx];
+    if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0) {
+        return m;
+    }
+    const ggml_tensor * state = cat->src[0];
+    const ggml_tensor * xt    = cat->src[1];
+    if (cat->type != GGML_TYPE_F32 || state->type != GGML_TYPE_F32 || xt->type != GGML_TYPE_F32 ||
+        state->nb[0] != sizeof(float) || cat->ne[3] != 1 || state->ne[0] > 8 /* conv width <= 9 (ssm_conv_concat.comp) */ ||
+        state->ne[1] != xt->ne[1] || state->ne[2] != xt->ne[2] || state->ne[3] != 1 || xt->ne[3] != 1 ||
+        (cat->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, node_idx) != 2) {
+        return m;
+    }
+    const int64_t nc = state->ne[0] + 1, n_t = xt->ne[0], nr = cat->ne[1], n_s = cat->ne[2];
+
+    int cpy_off = -1, conv_off = -1, silu_off = -1, last = 0;
+    const int window = allow_gaps ? 64 : 24;
+    for (int j = node_idx + 1; j < cgraph->n_nodes && j <= node_idx + window; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (ggml_op_is_empty(node->op)) {
+            continue;
+        }
+        if (node->op == GGML_OP_CPY && cpy_off < 0 && node->src[0]->op == GGML_OP_VIEW && node->src[0]->view_src == cat) {
+            const ggml_tensor * tail = node->src[0];
+            const ggml_tensor * cell = node;
+            // the last nc-1 columns of cat, written to a cell of (nc-1)*nr floats per sequence
+            if (tail->ne[0] != nc - 1 || tail->ne[1] != nr || tail->ne[2] != n_s || tail->ne[3] != 1 ||
+                tail->nb[1] != cat->nb[1] || tail->nb[2] != cat->nb[2] || tail->view_offs != (size_t)n_t * sizeof(float) ||
+                cell->type != GGML_TYPE_F32 || cell->nb[0] != sizeof(float) ||
+                cell->ne[0] != (nc - 1) * nr || cell->ne[1] != n_s || cell->ne[2] != 1 || cell->ne[3] != 1) {
+                return m;
+            }
+            cpy_off = j - node_idx;
+        } else if (node->op == GGML_OP_UNARY && silu_off < 0 && conv_off >= 0 && node->src[0] == cgraph->nodes[node_idx + conv_off]) {
+            // the SILU of the conv output may come before or after the CPY
+            const ggml_tensor * conv = cgraph->nodes[node_idx + conv_off];
+            if (ggml_get_unary_op(node) != GGML_UNARY_OP_SILU || node->type != GGML_TYPE_F32 ||
+                node->nb[0] != sizeof(float) || !ggml_is_contiguous(node) ||
+                (conv->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, node_idx + conv_off) != 1) {
+                return m;
+            }
+            silu_off = j - node_idx;
+        } else if (node->op == GGML_OP_SSM_CONV && conv_off < 0 && node->src[0] == cat) {
+            const ggml_tensor * w = node->src[1];
+            if (w->type != GGML_TYPE_F32 || w->ne[0] != nc || w->ne[1] != nr || w->nb[0] != sizeof(float) ||
+                node->type != GGML_TYPE_F32 || node->nb[0] != sizeof(float) ||
+                node->ne[0] != nr || node->ne[1] != n_t || node->ne[2] != n_s || node->ne[3] != 1 ||
+                cat->ne[0] != nc - 1 + n_t) {
+                return m;
+            }
+            conv_off = j - node_idx;
+        } else if (allow_gaps) {
+            continue;
+        } else if (cpy_off >= 0 && conv_off >= 0) {
+            break;
+        } else {
+            return m;
+        }
+        last = j - node_idx;
+        if (allow_gaps && cpy_off >= 0 && conv_off >= 0 && silu_off >= 0) {
+            break;
+        }
+    }
+    if (cpy_off < 0 || conv_off < 0) {
+        return m;
+    }
+    m.len = last + 1;
+    m.cpy_off = cpy_off;
+    m.conv_off = conv_off;
+    m.silu_off = silu_off;
+    return m;
+}
+
 // Weighted sum over the experts of a mixture-of-experts layer, in the form llm_graph_context::build_moe_ffn emits it:
 //
 //   w   = MUL(x [n_embd, k, n_tokens], weights [1, k, n_tokens])
@@ -18902,6 +19043,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_mul_multi_add = false;
+        ctx->fused_ssm_conv_concat = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_moe = VK_MOE_NONE;
         ctx->fused_gdn_cache = nullptr;
@@ -18918,9 +19060,22 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             const int mul_multi_add_len = moe_ok ? 0 : ggml_vk_can_fuse_mul_multi_add(ctx, cgraph, i);
             // Generated epilogues take precedence over the hand-written fusions they overlap with, except the MoE kernels.
             // An epilogue on the first expert mat-vec would take the chain that the MoE kernel fuses as a whole.
-            const bool fused_epilogue = !moe_ok && !mul_multi_add_len && ggml_vk_fuse_epilogue(ctx, cgraph, i);
-            uint32_t num_adds = (fused_epilogue || mul_multi_add_len) ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
-            if (mul_multi_add_len) {
+            const vk_ssm_conv_concat_match conv_concat = ggml_vk_match_ssm_conv_concat(ctx, cgraph, i, false);
+            const bool fused_epilogue = !moe_ok && !mul_multi_add_len && !conv_concat.len && ggml_vk_fuse_epilogue(ctx, cgraph, i);
+            uint32_t num_adds = (fused_epilogue || mul_multi_add_len || conv_concat.len) ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
+            if (conv_concat.len) {
+                ctx->num_additional_fused_ops = conv_concat.len - 1;
+                ctx->fused_ssm_conv_concat = true;
+                fusion_string = "CONCAT_CPY_SSM_CONV";
+                // two outputs: the conv result (the last node) and the new state cell written by the CPY
+                ctx->fused_ops_write_mask |= 1u << conv_concat.cpy_off;
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+                // the CPY's own destination view is its second source: an exact alias of its output is fine
+                op_srcs_fused_elementwise[conv_concat.cpy_off] = true;
+                // the new state is written over the old one (same recurrent cell); the shader reads the old state
+                // before it writes (barrier in ssm_conv_concat.comp), so the exact alias is safe
+                op_srcs_fused_elementwise[0] = true;
+            } else if (mul_multi_add_len) {
                 ctx->num_additional_fused_ops = mul_multi_add_len - 1;
                 ctx->fused_mul_multi_add = true;
                 fusion_string = "MUL_MULTI_ADD";
@@ -19175,7 +19330,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         if (ggml_vk_tensors_overlap(src, dst, op_srcs_fused_elementwise[k])) {
                             bool found = false;
                             for (int n = 0; n < k; ++n) {
-                                if (cgraph->nodes[i + n] == src) {
+                                // WHY view_src: the fused conv step never materialises the CONCAT, so a view of it
+                                // (the CPY's tail view) is as elided as the CONCAT itself
+                                if (cgraph->nodes[i + n] == src ||
+                                    (ctx->fused_ssm_conv_concat && src->view_src && cgraph->nodes[i + n] == src->view_src)) {
                                     found = true;
                                     break;
                                 }
@@ -19195,6 +19353,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_mul_multi_add = false;
+                ctx->fused_ssm_conv_concat = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 ctx->fused_moe = VK_MOE_NONE;
                 fusion_string = nullptr;
@@ -19468,6 +19627,65 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return keep_pattern(pattern);
         };
 
+        // CONCAT(state, x) + the CPY of its tail + SSM_CONV (+ SILU): one fused op. The graph is built with other
+        // nodes (the gated-delta-net state gather and write-back) between them, so bring the pattern's nodes
+        // next to the CONCAT, provided none of them depends on a node they would jump over. Its sources stay
+        // alive until the op has run (it reads them where the CONCAT used to run).
+        {
+            const vk_ssm_conv_concat_match cc = ggml_vk_match_ssm_conv_concat(ctx, graph, first_unused, true);
+            bool movable = cc.len > 0 && !used[first_unused];
+            std::vector<int> pattern; // graph indices of the real nodes, ascending
+            if (movable) {
+                pattern = { first_unused + cc.cpy_off, first_unused + cc.conv_off };
+                if (cc.silu_off >= 0) {
+                    pattern.push_back(first_unused + cc.silu_off);
+                }
+                std::sort(pattern.begin(), pattern.end());
+            }
+            std::vector<int> views; // the views the pattern's nodes read through, which must stay in front of them
+            for (int p = 0; movable && p < (int) pattern.size(); ++p) {
+                movable = !used[pattern[p]];
+                for (int s = 0; movable && s < GGML_MAX_SRC; ++s) {
+                    for (const ggml_tensor * v = graph->nodes[pattern[p]]->src[s]; v && is_empty(v); v = v->src[0]) {
+                        for (int q = first_unused + 1; q < pattern[p]; ++q) {
+                            if (graph->nodes[q] == v && !used[q]) {
+                                views.push_back(q);
+                            }
+                        }
+                    }
+                }
+                for (int f = first_unused + 1; movable && f < pattern[p]; ++f) {
+                    const bool is_pattern = std::find(pattern.begin(), pattern.end(), f) != pattern.end();
+                    if (!used[f] && !is_pattern && !is_empty(graph->nodes[f]) && is_src_of(graph->nodes[pattern[p]], graph->nodes[f])) {
+                        movable = false;
+                    }
+                }
+            }
+            if (movable) {
+                const ggml_tensor * last = graph->nodes[pattern.back()];
+                const ggml_tensor * cat  = graph->nodes[first_unused];
+                const ggml_tensor * conv = graph->nodes[first_unused + cc.conv_off];
+                const ggml_tensor * srcs[] = { cat->src[0], cat->src[1], conv->src[1] };
+                for (const ggml_tensor * src : srcs) {
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(src), const_cast<ggml_tensor *>(last));
+                }
+                std::sort(views.begin(), views.end());
+                views.erase(std::unique(views.begin(), views.end()), views.end());
+                std::vector<int> order = { first_unused };
+                order.insert(order.end(), views.begin(), views.end());
+                order.insert(order.end(), pattern.begin(), pattern.end());
+                for (int k : order) {
+                    new_order.push_back(graph->nodes[k]);
+                    used_node_set.insert(graph->nodes[k]);
+                    used[k] = true;
+                }
+                while (first_unused < graph->n_nodes && used[first_unused]) {
+                    first_unused++;
+                }
+                continue;
+            }
+        }
+
         // MUL by the expert weights + the row views and ADD chain that sum the experts: one fused op, so the
         // nodes stay together and in order. The fused op reads the MUL's sources when the last ADD would
         // have run, so keep them alive until then (the allocator must not hand their memory to the result).
@@ -19568,7 +19786,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             // would take the expert-weights MUL as its epilogue. That MUL starts the expert-weighted sum, which
             // is fused whole (see ggml_vk_can_fuse_mul_multi_add), so leave it for the next set.
             for (int k : r.nodes) {
-                if (ggml_vk_can_fuse_mul_multi_add(ctx, graph, k)) {
+                if (ggml_vk_can_fuse_mul_multi_add(ctx, graph, k) || ggml_vk_match_ssm_conv_concat(ctx, graph, k, true).len) {
                     return true;
                 }
             }
@@ -19616,7 +19834,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rope_view_set_rows_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
                 match_pattern(hc_post_sigmoid_gate_pattern, j) ||
-                ggml_vk_can_fuse_mul_multi_add(ctx, graph, j)) {
+                ggml_vk_can_fuse_mul_multi_add(ctx, graph, j) ||
+                ggml_vk_match_ssm_conv_concat(ctx, graph, j, true).len) {
                 continue;
             }
             bool ok = true;
