@@ -17759,6 +17759,10 @@ static vk_ssm_conv_concat_match ggml_vk_match_ssm_conv_concat(const ggml_backend
         return m;
     }
     const int64_t nc = state->ne[0] + 1, n_t = xt->ne[0], nr = cat->ne[1], n_s = cat->ne[2];
+    // WHY: the sequences go on the z axis of the dispatch, which has a device limit
+    if (n_s > ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
+        return m;
+    }
 
     int cpy_off = -1, conv_off = -1, silu_off = -1, last = 0;
     const int window = allow_gaps ? 64 : 24;
@@ -17848,6 +17852,10 @@ static int ggml_vk_can_fuse_mul_multi_add(const ggml_backend_vk_context * ctx, c
         return 0;
     }
     if (x->op == GGML_OP_MUL_MAT_ID && ggml_vk_use_mul_mat_vec_id(x)) {
+        return 0;
+    }
+    // WHY: the tokens go on the y axis of the dispatch, which has a device limit (65535 is the Vulkan minimum)
+    if (n_tokens > ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
         return 0;
     }
     // the product tensor is only read by the k row views and is not a graph output
@@ -18535,6 +18543,11 @@ bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgr
 }
 
 bool ggml_vk_tensors_overlap(const ggml_tensor * a, const ggml_tensor * b, bool elementwise) {
+    // WHY: tensors in host or other backends' buffers can't overlap a Vulkan result, and their buffer context is not a
+    // ggml_backend_vk_buffer_context (the generic fusion loop already skips them; the GDN-cache and conv-concat checks call this directly)
+    if (!a->buffer || !b->buffer || !ggml_backend_buffer_is_vk(a->buffer) || !ggml_backend_buffer_is_vk(b->buffer)) {
+        return false;
+    }
     ggml_backend_vk_buffer_context * a_buf_ctx = (ggml_backend_vk_buffer_context *)a->buffer->context;
     vk_buffer a_buf = a_buf_ctx->dev_buffer;
     ggml_backend_vk_buffer_context * b_buf_ctx = (ggml_backend_vk_buffer_context *)b->buffer->context;
@@ -19345,6 +19358,27 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     }
                 }
             }
+            if (ctx->fused_ssm_conv_concat && !need_disable) {
+                // WHY: op_srcs_fused_elementwise[0] above lets the CONCAT's sources alias an output exactly. That is
+                // only sound for the old state and the new state cell, and only when both index the cell the same
+                // way: ssm_conv_concat.comp keeps every reader of a channel's old state in the work group that
+                // overwrites it, which holds for state[p, c, s] == cell[c*(nc-1)+p, s] and for nothing else.
+                const ggml_tensor * cat   = cgraph->nodes[i];
+                const ggml_tensor * state = cat->src[0];
+                const ggml_tensor * xt    = cat->src[1];
+                const vk_ssm_conv_concat_match m = ggml_vk_match_ssm_conv_concat(ctx, cgraph, i, false);
+                const ggml_tensor * cell  = cgraph->nodes[i + m.cpy_off];
+                const ggml_tensor * conv  = cgraph->nodes[i + m.conv_off];
+                // the conv result (not necessarily the last node: the CPY may follow the SILU)
+                const ggml_tensor * out   = cgraph->nodes[i + (m.silu_off >= 0 ? m.silu_off : m.conv_off)];
+                if (ggml_vk_tensors_overlap(xt, cell, false) || ggml_vk_tensors_overlap(xt, out, false) ||
+                    ggml_vk_tensors_overlap(state, out, false) || ggml_vk_tensors_overlap(conv->src[1], cell, false)) {
+                    need_disable = true;
+                } else if (ggml_vk_tensors_overlap(state, cell, false) &&
+                           (state->nb[1] != (state->ne[0]) * sizeof(float) || state->nb[2] != cell->nb[1])) {
+                    need_disable = true;
+                }
+            }
             if (need_disable) {
                 ctx->num_additional_fused_ops = 0;
                 ctx->fused_ops_write_mask = 1;
@@ -19658,6 +19692,26 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     const bool is_pattern = std::find(pattern.begin(), pattern.end(), f) != pattern.end();
                     if (!used[f] && !is_pattern && !is_empty(graph->nodes[f]) && is_src_of(graph->nodes[pattern[p]], graph->nodes[f])) {
                         movable = false;
+                    }
+                }
+            }
+            if (movable) {
+                // WHY: the CPY writes the recurrent cache, and moving it up must not carry the write over a node that
+                // reads or writes that cache through some other view (data edges do not show that)
+                const ggml_tensor * cache = graph->nodes[first_unused + cc.cpy_off]->src[1];
+                while (cache->view_src) {
+                    cache = cache->view_src;
+                }
+                for (int f = first_unused + 1; movable && f <= pattern.back(); ++f) {
+                    if (used[f] || is_empty(graph->nodes[f]) || std::find(pattern.begin(), pattern.end(), f) != pattern.end()) {
+                        continue;
+                    }
+                    for (int s = 0; movable && s < GGML_MAX_SRC; ++s) {
+                        const ggml_tensor * t = graph->nodes[f]->src[s];
+                        while (t && t->view_src) {
+                            t = t->view_src;
+                        }
+                        movable = t != cache;
                     }
                 }
             }
