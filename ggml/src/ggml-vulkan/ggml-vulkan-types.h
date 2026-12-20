@@ -1120,6 +1120,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_mul_multi_add_f32;
+    vk_pipeline pipeline_ssm_conv_concat_f32;
+    vk_pipeline pipeline_ssm_conv_concat_silu_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
@@ -1613,6 +1615,8 @@ struct ggml_backend_vk_context {
     bool fused_hc_post_gate {};
     // MUL by the expert weights + the ADD chain that sums the experts, one op (ggml_vk_mul_multi_add)
     bool fused_mul_multi_add {};
+    // CONCAT(state, x) + CPY of its tail + SSM_CONV (+ SILU) as one op (ggml_vk_ssm_conv_concat)
+    bool fused_ssm_conv_concat {};
     // GATED_DELTA_NET whose state write goes straight to this recurrent-cache view (the CPY that
     // followed it is skipped, see ggml_vk_gdn_cache_cpy)
     const ggml_tensor * fused_gdn_cache {};
