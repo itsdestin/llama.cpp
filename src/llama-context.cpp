@@ -2697,12 +2697,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded && state_backend) {
-            // WHY: a device-side wait instead of a host wait. The host used to block here until the target batch had
-            // finished, so the GPU sat idle while the host built and submitted the MTP graph after every prefill ubatch
-            // (MTP-on prompt reading ran 10-12% slower than MTP-off, the MTP graph itself costs ~4%). With the wait queued
-            // on the device, the MTP graph is built and submitted while the target batch still runs and starts the moment
-            // it ends. This is the same pattern as the ev_layer_inp_read wait below, in the other direction.
+        // WHY: a device-side wait instead of a host wait where it is safe. The host used to block here until the target
+        // batch had finished, so the GPU sat idle while the host built and submitted the MTP graph after every prefill
+        // ubatch (MTP-on prompt reading ran 10-12% slower than MTP-off, the MTP graph itself costs ~4%). Queued on the
+        // device, the MTP work starts the moment the target batch ends. Only for the backend that runs the MTP graph
+        // (backends[0], where the state rows are read), for devices that support events, and not on Metal, where a queued
+        // wait for a whole target batch trips the command buffer timeout (see the layer input case above).
+        bool dev_wait = false;
+        if (state_src->ev_h_nextn_written_recorded && state_backend && state_backend == backends[0].get()) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(state_backend);
+            ggml_backend_dev_props props;
+            ggml_backend_dev_get_props(dev, &props);
+            const std::string reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
+            dev_wait = props.caps.events && reg_name != "Metal";
+        }
+        if (dev_wait) {
             ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
         } else if (state_src->ev_h_nextn_written_recorded) {
             ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
