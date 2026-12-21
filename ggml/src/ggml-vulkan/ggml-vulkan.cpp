@@ -6898,7 +6898,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
 
     if (ctx->device->vendor_id == VK_VENDOR_ID_AMD) {
         static const uint32_t xm = xenv("XV_LARGE_M", 0), xk = xenv("XV_LARGE_K", 1024), xmk = xenv("XV_LARGE_MINM", 0);
+        static const uint32_t xnq = xenv("XV_LARGE_NQ_M", 0);
         if (m <= xm && m >= xmk && k >= xk) dmmv_wg = DMMV_WG_SIZE_LARGE;
+        // float weights (f32/f16/bf16): their own bound, no n limit
+        if (xnq && (a_type == GGML_TYPE_F32 || a_type == GGML_TYPE_F16 || a_type == GGML_TYPE_BF16) && m <= xnq && k >= xk) dmmv_wg = DMMV_WG_SIZE_LARGE;
     }
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
