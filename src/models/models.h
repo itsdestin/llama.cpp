@@ -3287,9 +3287,11 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                           bool   store_only = false); // see build_attn_qsa, ignored without an indexer
 
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
+        // store_only: write K and V to the cache and return nullptr without attending, for rows that only later tokens read
         ggml_tensor * build_attn_qsa(
         llm_graph_input_attn_kv * inp,
                     ggml_tensor * q_cur,
@@ -3299,7 +3301,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel_rows,
                         int64_t   n_sel,
                           float   kq_scale,
-                            int   il);
+                            int   il,
+                           bool   store_only);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
