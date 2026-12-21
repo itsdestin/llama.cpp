@@ -4107,6 +4107,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[1][0][pm][i], name + "_bf16_f32" + suffix, RMS_SHADER(rms_norm_mul_add_bf16_f32), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
             ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_add[1][1][pm][i], name + "_bf16_bf16" + suffix, RMS_SHADER(rms_norm_mul_add_bf16_bf16), "main", 5, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, pm, block_size, rms_unroll}, 1, true, rms_subgroups);
         }
+        // RMS_NORM + MUL that also writes the q8_1 copy of its result. Needs clustered subgroup ops over 32 invocations
+        // (one q8_1 block) and shuffles, and the quantize pipeline it stands in for.
+        if (rms_subgroups && device->subgroup_clustered && device->subgroup_shuffle && device->subgroup_size >= 32 &&
+            device->subgroup_require_full_support && device->pipeline_quantize_q8_1_x4) {
+            ggml_vk_create_pipeline2(device, device->pipeline_rms_norm_mul_q8_1[i], "rms_norm_mul_q8_1_f32" + suffix, rms_norm_mul_q8_1_f32_subgroup_len, rms_norm_mul_q8_1_f32_subgroup_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0, block_size, rms_unroll}, 1, true, rms_subgroups);
+        }
     }
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_partials_f32, "rms_norm_mul_add_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 0}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_add_mul_partials_f32, "rms_norm_mul_add_mul_partials_f32", rms_norm_mul_add_partials_f32_len, rms_norm_mul_add_partials_f32_data, "main", 6, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 1}, 1, true);
@@ -13386,6 +13392,47 @@ void ggml_vk_rms_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         return;
     }
 
+    if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_Q8_1) {
+        ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * weight = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+        const ggml_tensor * mm = ggml_vk_rms_norm_mul_q8_consumer(ctx, cgraph, node_idx);
+        GGML_ASSERT(ctx->num_additional_fused_ops == 1 && mm != nullptr);
+
+        // the q8_1 copy goes where the mat-vec's own quantize pass would put it, and is recorded as that pass's result
+        const uint64_t y_sz = ggml_vk_align_size(ggml_nelements(mul), 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1);
+        if (ctx->prealloc_size_y < y_sz) {
+            ctx->prealloc_size_y = y_sz;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_y_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+
+        vk_op_binary_push_constants pc = ggml_vk_rms_norm_push_constants(src0, weight, mul, op_params[0], 0);
+        init_pushconst_tensor_offsets(ctx, pc, src0, weight, nullptr, nullptr, mul);
+
+        vk_pipeline pipeline = ggml_vk_rms_norm_pipeline(ctx->device->pipeline_rms_norm_mul_q8_1, src0->ne[0]);
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+            {
+                ggml_vk_tensor_subbuffer(ctx, src0, true),
+                ggml_vk_tensor_subbuffer(ctx, weight, true),
+                ggml_vk_tensor_subbuffer(ctx, mul, true),
+                ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0),
+            }, pc, {
+                (uint32_t)src0->ne[1],
+                std::min((uint32_t)src0->ne[2], ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
+                std::min((uint32_t)src0->ne[3], ctx->device->properties.limits.maxComputeWorkGroupCount[2]),
+            });
+        // the mat-vec reads prealloc_y; the next writer of it has to wait for that
+        ctx->prealloc_y_need_sync = true;
+        ctx->prealloc_y_last_pipeline_used = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1).get();
+        ctx->prealloc_y_last_tensor_used = mm->src[1];
+        ctx->prealloc_y_last_k_padded = false;
+        ggml_vk_rms_norm_finish(ctx, src0);
+        return;
+    }
+
     if (ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD || ctx->fused_rms_norm_mode == RMS_NORM_MUL_ADD_MUL) {
         ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         ggml_tensor * add = cgraph->nodes[node_idx + 2];
@@ -17064,6 +17111,51 @@ bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct 
     return true;
 }
 
+// WHY: in decode the mat-vec that follows a norm quantizes its input to q8_1 in a dispatch of its own, with a barrier
+// after it. The norm already holds the values, so it can write that copy too (RMS_NORM_MUL_Q8_1) and the quantize
+// dispatch is skipped. This returns the MUL_MAT that would run on the norm's result as an integer-dot mat-vec,
+// if the node after RMS_NORM + MUL is one (skipping the reshapes in between), otherwise nullptr.
+const ggml_tensor * ggml_vk_rms_norm_mul_q8_consumer(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    // WHY opt-in: experimental. test-backend-ops FUSION_EXACT_NORM_MUL_Q8 fails intermittently for n_tokens>1 (race not found), so it is off by default.
+    { static const bool on = getenv("GGML_VK_NORM_Q8_FUSION") != nullptr; if (!on) return nullptr; }
+    if (ctx->device->disable_fusion || !ctx->device->pipeline_rms_norm_mul_q8_1[0] || node_idx + 2 >= cgraph->n_nodes ||
+        !ggml_vk_can_fuse(ctx, cgraph, node_idx, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+        return nullptr;
+    }
+    const ggml_tensor * rms = cgraph->nodes[node_idx];
+    const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+    // f32 in and out; whole q8_1 blocks (32) and whole q8_1_x4 groups (128) per row, so rows tile the quantized copy exactly
+    if (rms->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || rms->src[0]->type != GGML_TYPE_F32 ||
+        rms->ne[0] % 128 != 0 || !ggml_is_contiguous(mul) ||
+        ggml_nelements(mul) > (int64_t) ctx->device->properties.limits.maxStorageBufferRange / 4) {
+        return nullptr;
+    }
+    int j = node_idx + 2;
+    while (j < cgraph->n_nodes && ggml_op_is_empty(cgraph->nodes[j]->op)) {
+        j++;
+    }
+    if (j >= cgraph->n_nodes) {
+        return nullptr;
+    }
+    const ggml_tensor * mm = cgraph->nodes[j];
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[2] != nullptr) {
+        return nullptr;
+    }
+    // the mat-vec reads exactly the norm's result, flattened: the MUL itself or a reshape of all of it
+    const ggml_tensor * y = mm->src[1];
+    if (y != mul && !(y->view_src == mul && y->view_offs == 0 && ggml_is_contiguous(y) && ggml_nelements(y) == ggml_nelements(mul))) {
+        return nullptr;
+    }
+    if (ggml_vk_mul_mat_path(ctx, mm) != VK_MUL_MAT_VEC) {
+        return nullptr;
+    }
+    bool quantize_y = false;
+    if (!ggml_vk_mat_vec_pipeline(ctx, mm, false, quantize_y) || !quantize_y) {
+        return nullptr;
+    }
+    return mm;
+}
+
 bool ggml_vk_can_fuse_rms_norm_set_rows(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                                int node_idx) {
     const ggml_tensor * rms = cgraph->nodes[node_idx];
@@ -17469,11 +17561,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             // epilogue anchor, but the pattern's ADDs do not read the MUL directly.
             const int mul_multi_add_len = ggml_vk_can_fuse_mul_multi_add(ctx, cgraph, i);
             const vk_ssm_conv_concat_match conv_concat = ggml_vk_match_ssm_conv_concat(ctx, cgraph, i, false);
-            const bool fused_epilogue = !mul_multi_add_len && !conv_concat.len && ggml_vk_fuse_epilogue(ctx, cgraph, i);
+            // takes precedence over a generated epilogue: the hand-written RMS_NORM + MUL shader is the one that has the q8_1 output
+            const bool norm_q8 = cgraph->nodes[i]->op == GGML_OP_RMS_NORM && ggml_vk_rms_norm_mul_q8_consumer(ctx, cgraph, i) != nullptr;
+            const bool fused_epilogue = !mul_multi_add_len && !conv_concat.len && !norm_q8 && ggml_vk_fuse_epilogue(ctx, cgraph, i);
 #else
             const int mul_multi_add_len = ggml_vk_can_fuse_mul_multi_add(ctx, cgraph, i);
             const vk_ssm_conv_concat_match conv_concat = ggml_vk_match_ssm_conv_concat(ctx, cgraph, i, false);
             const bool fused_epilogue = false;
+            const bool norm_q8 = cgraph->nodes[i]->op == GGML_OP_RMS_NORM && ggml_vk_rms_norm_mul_q8_consumer(ctx, cgraph, i) != nullptr;
 #endif
             uint32_t num_adds = (fused_epilogue || mul_multi_add_len || conv_concat.len) ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
             if (conv_concat.len) {
@@ -17494,6 +17589,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 fusion_string = "MUL_MULTI_ADD";
                 // the shader reads the products' sources while it writes the sum: nothing may overlap
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (norm_q8) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_rms_norm_mode = RMS_NORM_MUL_Q8_1;
+                fusion_string = "RMS_NORM_MUL_Q8_1";
+                // as RMS_NORM_MUL below: whole rows are consumed before they are overwritten, one workgroup per row
+                op_srcs_fused_elementwise[0] = true;
+                op_srcs_fused_elementwise[1] = true;
             } else if (fused_epilogue) {
 #ifdef GGML_VULKAN_CODEGEN
                 const vk_epilogue & epilogue = *ctx->epilogue;

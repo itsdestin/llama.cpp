@@ -19,6 +19,7 @@ layout (push_constant) uniform parameter
 } p;
 
 #include "types.glsl"
+#include "quantize_q8_1_funcs.glsl"
 
 layout(constant_id = 0) const uint GROUP_SIZE = 32;
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -77,9 +78,9 @@ void quantize(const uint wgid) {
     const float amax = subgroupClusteredMax(thread_max, 8);
 #endif
 
-    const float d = amax / 127.0;
-    const float d_inv = d != 0.0 ? 1.0 / d : 0.0;
-    vals = round(vals * d_inv);
+    float d, d_inv;
+    q8_1_scale(amax, d, d_inv);
+    vals = q8_1_quant(vals, d_inv);
 
 #ifndef QBLOCK_X4
     data_b[ib].qs[iqs] = pack32(i8vec4(round(vals)));

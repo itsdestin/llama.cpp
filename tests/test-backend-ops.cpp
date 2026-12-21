@@ -4180,6 +4180,8 @@ struct test_fusion_bit_exact : public test_case {
         CONV_CONCAT,   // causal conv of a recurrent layer: CONCAT(state, x^T), CPY of its tail into a cell, SSM_CONV + SILU
                        // (head_dim = conv width nc, n_heads = channels)
         CONV_CONCAT_INPLACE, // the same, with the state being the cell it is written back to (as the recurrent cache does)
+        NORM_MUL_Q8,   // RMS_NORM + MUL whose result feeds a q8_0 mat-vec (the Vulkan norm also writes the mat-vec's q8_1 input)
+                       // (head_dim = norm row, n_heads = rows per token; the mat-vec flattens both)
     };
     const kind_t kind;
     const int64_t head_dim;
@@ -4198,6 +4200,7 @@ struct test_fusion_bit_exact : public test_case {
             case NORM_MUL_ROPE: return "FUSION_EXACT_NORM_MUL_ROPE";
             case CONV_CONCAT:   return "FUSION_EXACT_CONV_CONCAT";
             case CONV_CONCAT_INPLACE: return "FUSION_EXACT_CONV_CONCAT_INPLACE";
+            case NORM_MUL_Q8:   return "FUSION_EXACT_NORM_MUL_Q8";
             default:            return "FUSION_EXACT_MUL_MULTI_ADD";
         }
     }
@@ -4271,6 +4274,37 @@ struct test_fusion_bit_exact : public test_case {
             };
             fused    = conv_step(false);
             separate = conv_step(true);
+        } else if (kind == NORM_MUL_Q8) {
+            // as the hyper-connection mix of Qwen4: a grouped RMS norm times its gamma, flattened into the mat-vec's input.
+            // The norm result also leaves the graph, like its other readers in the model. The separate copy puts a
+            // GET_ROWS between the norm and the mat-vec, so the mat-vec quantizes its own input.
+            // The mat-vec itself is not exact against the CPU (the CPU quantizes its input to q8_0, the GPU to q8_1), so the
+            // output carries only the norm result plus 1e6 x the difference of the two mat-vec results: zero, as on the CPU,
+            // unless the fused norm's quantized copy differs from the separate pass by even one bit.
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_heads, n_tokens);
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_dim, n_heads);
+            ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, head_dim * n_heads, 96);
+            auto chain = [&](bool separate_ops, ggml_tensor *& mm_out) {
+                ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w);
+                if (separate_ops) {
+                    xn = barrier(xn);
+                }
+                mm_out = ggml_mul_mat(ctx, m, ggml_reshape_2d(ctx, xn, head_dim * n_heads, n_tokens));
+                return ggml_cont(ctx, xn);
+            };
+            ggml_tensor * mm_f, * mm_s;
+            fused    = chain(false, mm_f);
+            separate = chain(true, mm_s);
+            ggml_tensor * xn_out = ggml_add(ctx, fused, ggml_scale(ctx, ggml_sub(ctx, fused, separate), 1e6f));
+            ggml_tensor * mm_dif = ggml_scale(ctx, ggml_sub(ctx, mm_f, mm_s), 1e6f);
+            // the graph is laid out in the order the output visits its inputs: the mat-vec's difference first puts the
+            // mat-vec right after the norm (as in the model), n_seqs == 2 puts the norm's other reader first so the
+            // mat-vec is not the next node and the norm must not fuse
+            ggml_tensor * a = ggml_reshape_1d(ctx, xn_out, ggml_nelements(xn_out));
+            ggml_tensor * b = ggml_reshape_1d(ctx, mm_dif, ggml_nelements(mm_dif));
+            ggml_tensor * out = n_seqs == 2 ? ggml_concat(ctx, a, b, 0) : ggml_concat(ctx, b, a, 0);
+            ggml_set_name(out, "out");
+            return out;
         } else if (kind == MUL_MULTI_ADD) {
             // as build_moe_ffn: experts * weights, a view per expert, summed in expert order
             ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_heads, n_tokens);
@@ -14816,6 +14850,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT_INPLACE, 4, 8192, 512, 2));
     test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT, 9, 100, 17, 2));
     test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT, 10, 100, 17, 2));
+    // WHY: the norm that also writes its mat-vec's q8_1 input. Qwen4's shape (2048 x 4 streams) at decode and at
+    // the small batches of a verify pass, a larger batch (where the mat-vec is a matrix multiply and the norm
+    // stands alone), row lengths that are one block, several blocks, and one that is not a multiple of 128 (unfused)
+    for (int64_t n_tokens : { 1, 2, 3, 8, 9, 33 }) {
+        for (int64_t head_dim : { 128, 256, 640, 2048 }) {
+            for (int64_t n_heads : { 1, 4 }) {
+                test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::NORM_MUL_Q8, head_dim, n_heads, n_tokens));
+            }
+        }
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::NORM_MUL_Q8, 192, 4, n_tokens)); // 768 per token: not a multiple of 128 per row
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::NORM_MUL_Q8, 4096, 2, n_tokens));
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::NORM_MUL_Q8, 2048, 4, n_tokens, 2)); // the mat-vec does not follow the norm
+    }
     for (int64_t n_tokens : { 1, 5, 37, 512 }) {
         for (int64_t n_expert : { 2, 3, 8, 10, 11 }) {
             test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::MUL_MULTI_ADD, 2048, n_expert, n_tokens));

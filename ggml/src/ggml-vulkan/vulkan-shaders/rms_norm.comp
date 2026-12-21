@@ -51,6 +51,45 @@ layout (binding = 4) readonly buffer E {float data_e[];};
 
 layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
+#elif RMS_NORM_Q8_1_FUSION
+
+// WHY: the result of RMS_NORM + MUL often feeds an integer-dot mat-vec that wants its input quantized to q8_1
+// (quantize_q8_1.comp). The row is already in registers here, so the quantized copy is written too and the
+// mat-vec's separate quantize dispatch and the barrier after it disappear. The f32 result is still written
+// for any other reader of the norm output.
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#include "quantize_q8_1_funcs.glsl"
+layout (binding = 3) writeonly buffer Q {block_q8_1_x4 data_q[];};
+
+// One value per invocation, the 32 consecutive columns of a q8_1 block are 32 consecutive invocations (BLOCK_SIZE is a
+// multiple of 32 and the workgroup's invocations are the subgroup's in order). Same arithmetic, operation by operation,
+// as quantize_q8_1.comp, so the bytes are identical to the separate pass.
+void quantize_q8_1_store(const uint fidx, const bool valid, const float v) {
+    const float amax = subgroupClusteredMax(abs(v), 32);
+    float d, d_inv;
+    q8_1_scale(amax, d, d_inv);
+    const float q = q8_1_quant(v, d_inv);
+    const float sum = subgroupClusteredAdd(q, 32);
+    // the four values of a 32-bit word of the block come from four neighbouring invocations
+    const float q1 = subgroupShuffle(q, gl_SubgroupInvocationID + 1);
+    const float q2 = subgroupShuffle(q, gl_SubgroupInvocationID + 2);
+    const float q3 = subgroupShuffle(q, gl_SubgroupInvocationID + 3);
+    const uint lane = fidx % 32;
+    if (valid) {
+        const uint ib = fidx / 32;
+        const uint outer = ib / 4;
+        const uint inner = ib % 4;
+        if ((lane % 4) == 0) {
+            data_q[outer].qs[inner * 8 + lane / 4] = pack32(i8vec4(round(vec4(q, q1, q2, q3))));
+        }
+        if (lane == 0) {
+            data_q[outer].ds[inner] = f16vec2(vec2(d, sum * d));
+        }
+    }
+}
+
 #endif
 
 #define STORE_DEFAULT(idx, v) data_d[get_doffset() + (idx)] = FLOAT_TO_D(v)
@@ -153,6 +192,21 @@ void rms_norm(uint num_iters) {
                     value *= FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + fastmod(col, p.ne10)]));
                 }
                 data_d[d_offset + col] = D_TYPE(value);
+            }
+#elif RMS_NORM_Q8_1_FUSION
+            // out = norm(a) * b, as the do_multiply loops below, plus its q8_1 copy. No early continue: the clustered
+            // subgroup operations need every invocation of a cluster, and out-of-range ones contribute zeros.
+            [[unroll]] for (uint col = tid, idx = 0; idx < num_iters; col += BLOCK_SIZE, ++idx) {
+                const bool valid = col < ncols;
+                // WHY precise: the result must round like RMS_NORM then MUL run one by one, (scale * a) * b. Without it the
+                // compiler may reassociate the two multiplies, which moves the last bit (see the epilogue in ggml-vulkan-codegen.cpp).
+                precise FLOAT_TYPE value = FLOAT_TYPE(0);
+                if (valid) {
+                    value = scale * FLOAT_TYPE(A_TO_FLOAT(data_a[a_offset + col]));
+                    value = value * FLOAT_TYPE(B_TO_FLOAT(data_b[b_offset + (ncols > p.ne10 ? fastmod(col, p.ne10) : col)]));
+                    data_d[d_offset + col] = FLOAT_TO_D(value);
+                }
+                quantize_q8_1_store(d_offset - get_doffset() + col, valid, float(value));
             }
 #else
             if (do_multiply) {
