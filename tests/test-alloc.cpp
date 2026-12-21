@@ -675,6 +675,31 @@ static void test_reallocation() {
     }
 }
 
+// a leaf that no node reads can grow between two graphs of the same shape, its slot has to grow with it
+static void test_reallocation_unused_leaf() {
+    dummy_backend    backend = dummy_backend_init(32, /*align*/ 4);
+    ggml_gallocr_ptr galloc;
+    for (size_t unused_size : { 8, 24 }) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * unused = make_input_with_size(ctx, unused_size);
+        ggml_tensor * x      = make_input_with_size(ctx, 8);
+        ggml_tensor * y      = ggml_add(ctx, x, x);
+        assign_names(ctx);
+        ggml_build_forward_expand(graph, unused);
+
+        if (!galloc) {
+            galloc = allocate_graph(graph, y, &backend.buffer_type);
+        } else {
+            ggml_set_output(y);
+            ggml_build_forward_expand(graph, y);
+            bool result = ggml_gallocr_alloc_graph(galloc.get(), graph);
+            GGML_ASSERT(result);
+        }
+        GGML_ASSERT(!memory_overlap(unused, x));
+        GGML_ASSERT(!memory_overlap(unused, y));
+    }
+}
+
 static void test_backend_graph_optimize(ggml_backend_t /*backend*/, ggml_cgraph * graph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(graph->n_nodes == 3);
     params->add_alloc_dep(params->user_data, graph->nodes[0], graph->nodes[2]);
@@ -1449,6 +1474,7 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_reallocation_unused_leaf", test_reallocation_unused_leaf);
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_sched_grow_graph_size", test_sched_grow_graph_size);
