@@ -18103,6 +18103,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192,  n, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1})); // big FFN reference
     }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 64, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
     // WHY: reply writing (n = 1) and guess-ahead verification (n = 2..8) of Qwen3.5/4-35B-A3B. The same dense Q8_0 shapes as
     // above, but with a handful of columns: these are the memory-bound mat-vecs whose speed decides tokens per second, so they
     // are the reference for judging workgroup size, rows per workgroup and the mat-vec / int8 choice by matrix size.
