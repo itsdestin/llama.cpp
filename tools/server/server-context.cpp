@@ -268,6 +268,24 @@ struct server_batch {
     }
 };
 
+
+// HUNT-INSTR (investigation only, not for upstream): wall-time accumulators per phase of the server loop, printed every 4 s of activity
+void hunt_spec_dump(); // from common/speculative.cpp
+struct hunt_acc { int64_t us = 0; int64_t n = 0; };
+static hunt_acc H_draft, H_submit, H_sync, H_specproc, H_accept, H_samp1, H_total, H_pre, H_post;
+static int64_t H_last_end = 0, H_gap_us = 0, H_print = 0;
+struct hunt_t { hunt_acc & a; int64_t t0; hunt_t(hunt_acc & a_) : a(a_), t0(ggml_time_us()) {} ~hunt_t() { a.us += ggml_time_us() - t0; a.n++; } };
+static void hunt_dump() {
+    if (!getenv("LLAMA_HUNT_TIMING")) return;
+    int64_t now = ggml_time_us();
+    if (now - H_print < 4000000) return;
+    if (H_total.n == 0) { H_print = now; return; }
+    H_print = now;
+    auto f = [](const char * nm, hunt_acc & a) { fprintf(stderr, "HUNT %-9s n=%6lld total=%8.1f ms avg=%7.3f ms\n", nm, (long long) a.n, a.us / 1000.0, a.n ? a.us / 1000.0 / a.n : 0.0); a = hunt_acc(); };
+    f("update", H_total); f("pre", H_pre); f("draft", H_draft); f("submit", H_submit); f("sync", H_sync); f("post", H_post); f("specproc", H_specproc); f("accept", H_accept); f("samp1", H_samp1);
+    fprintf(stderr, "HUNT gap_between_updates total=%8.1f ms\n", H_gap_us / 1000.0); H_gap_us = 0;
+    hunt_spec_dump();
+}
 struct server_slot {
     int id;
 
@@ -3561,6 +3579,8 @@ private:
     }
 
     void update_slots() {
+        const int64_t H_t0 = ggml_time_us(); if (H_last_end) H_gap_us += H_t0 - H_last_end;
+        struct H_end { int64_t t0; ~H_end() { H_total.us += ggml_time_us() - t0; H_total.n++; H_last_end = ggml_time_us(); hunt_dump(); } } H_end_{H_t0};
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -3604,6 +3624,7 @@ private:
 
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);
+            hunt_t Hp(H_pre);
             pre_decode();
         } catch (const std::exception & e) {
             SRV_ERR("pre_decode() failed: %s\n", e.what());
@@ -3682,6 +3703,7 @@ private:
 
             try {
                 scoped_timer t(t_post_decode, n_post_decode);
+                hunt_t Hq(H_post);
                 post_decode(n_tokens, off);
             } catch (const std::exception & e) {
                 SRV_ERR("post_decode() failed: %s\n", e.what());
@@ -3934,6 +3956,7 @@ private:
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
+                hunt_t Hd(H_draft);
                 common_speculative_draft(spec.get());
             });
         }
@@ -4693,8 +4716,9 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            { hunt_t Hs(H_submit); ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get()); }
             if (ret == 0 && has_output) {
+                hunt_t Hy(H_sync);
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -4758,6 +4782,7 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                hunt_t Hc(H_specproc);
                 ok = common_speculative_process(spec.get(), batch.view);
             });
 
@@ -4876,6 +4901,7 @@ private:
             llama_token id;
             {
                 scoped_timer timer(t_sampl, n_sampl);
+                hunt_t H1(H_samp1);
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
@@ -4954,6 +4980,7 @@ private:
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
+                    hunt_t Ha(H_accept);
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
 

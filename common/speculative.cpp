@@ -1952,6 +1952,14 @@ public:
     }
 };
 
+
+// HUNT-INSTR (investigation only): MTP process() phase timers, printed with the server's HUNT lines
+static int64_t g_hunt_spec_us[4] = {0,0,0,0}; static int64_t g_hunt_spec_n[4] = {0,0,0,0};
+void hunt_spec_add(int i, int64_t us) { g_hunt_spec_us[i] += us; g_hunt_spec_n[i]++; }
+void hunt_spec_dump() {
+    static const char * nm[3] = {"batch-prep", "dft-llama_process", "get-h-row(sync)"};
+    for (int i = 0; i < 3; ++i) { fprintf(stderr, "HUNT spec.%-18s n=%6lld total=%8.1f ms avg=%7.3f ms\n", nm[i], (long long) g_hunt_spec_n[i], g_hunt_spec_us[i]/1000.0, g_hunt_spec_n[i] ? g_hunt_spec_us[i]/1000.0/g_hunt_spec_n[i] : 0.0); g_hunt_spec_us[i]=0; g_hunt_spec_n[i]=0; }
+}
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -2135,6 +2143,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t n_tokens = batch_in.size();
+        const int64_t HT0 = ggml_time_us();
 
         // remember the first and last batch index for each sequence
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
@@ -2214,7 +2223,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     llama_set_nextn_layer_offset(ctx_dft, head);
                 }
 
+                const int64_t HT1 = ggml_time_us();
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                hunt_spec_add(1, ggml_time_us() - HT1); hunt_spec_add(0, HT1 - HT0);
                 if (rc != 0) {
                     SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
                             head, (int) rc, (int) batch_in.tokens[0].pos[0]);
@@ -2254,7 +2265,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dev_rows) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
+                const int64_t HT2 = ggml_time_us();
                 llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
+                hunt_spec_add(2, ggml_time_us() - HT2);
                 continue;
             }
 
