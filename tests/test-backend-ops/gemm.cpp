@@ -1322,9 +1322,57 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_pos(GGML_TYPE_Q5_K, GGML_TYPE_F32, 1000, 13, 4608, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 6170, 13, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 1000, 21, 4608, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, true));
+    // Vulkan coopmat int8 (RDNA3/4) quantized matmul: the output epilogue writes whole 16-row groups with 16-byte stores when
+    // m (the dst row stride) is a multiple of 4, and falls back to per-element stores otherwise or for a partial last group.
+    // m = 16/32/48 are all full groups, 100/132/260/300 end in a partial group (132 and 260 are multiples of 4 so they take the
+    // wide path for the full groups and the scalar path for the tail), 17/20/30 are not multiples of 4 or 16. n covers a partial
+    // column tile (9, 33, 130) and the batched/broadcast layouts.
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_NL}) {
+        for (int64_t m : {16, 17, 20, 30, 32, 48, 100, 132, 260, 300}) {
+            for (int64_t n : {9, 33, 130}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, 256, {1, 1}, {1, 1}));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  64, 33, 512, {3, 2}, {2, 2}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 132, 33, 512, {2, 3}, {1, 2}));
+    }
+    // dense Q8_0 prompt shapes where the output write dominates (short K, wide M) or split-K is considered (long K, narrow M)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192, 512,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  260, 512, 8192, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  512, 512, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048, 512,  512, {1, 1}, {1, 1}));
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
+    // Vulkan row-per-lane MUL_MAT_ID (few rows per expert; q4_K/q5_K/q6_K, K % 256 == 0). It is on by default only on some
+    // GPUs; elsewhere set GGML_VK_FORCE_MMID_ROWS=1 to run these cases through it. Tiles hold 16 activation rows, a workgroup
+    // 128 weight rows. The default limit on the average rows per expert is 128 (q4_K), 64 (q5_K) and 32 (q6_K): keep in sync
+    // with ggml_vk_mmid_rows_max_rpe() in ggml-vulkan.cpp.
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        const int max_rpe = type_a == GGML_TYPE_Q4_K ? 128 : type_a == GGML_TYPE_Q5_K ? 64 : 32;
+        // rows per expert that are not a multiple of the 16-row tile (1, 5, 17, ...), odd M and M of one row, K of one and
+        // of three superblocks (q6_K blocks are 210 bytes, so an odd block count leaves rows only 2-byte aligned)
+        for (int64_t m : {1, 127, 129, 200}) {
+            for (int64_t n : {1, 5, 16, 17, 33}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, m, n, 512));
+            }
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, m, 70, 256));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, true,  m, 33, 768));
+        }
+        // 64 experts, 3 tokens x 2 used: at most 6 experts get rows, the others are empty
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 2, false, 130, 3, 512));
+        // nearly all ids hit the same expert (several full tiles for one expert, the rest empty), and skipped ids
+        test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, 32, 4, false, 130, 37, 512));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 130, 21, 512, 0, false, true));
+        // experts strided inside a larger tensor, ids with an offset
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 130, 21, 512, 160, true));
+        // a BF16 result (#34878) must not go through the row kernel, which writes f32: it falls back to the tiled matmul
+        test_cases.emplace_back(new test_mul_mat_id_compute_type(GGML_TYPE_BF16, type_a, GGML_TYPE_BF16, 8, 2, false, 256, 32, 1024));
+        // the limit: average rows per expert = n * n_used / n_mats = max_rpe - 1, max_rpe, max_rpe + 1 (8 experts, 2 used)
+        for (int n : {4 * max_rpe - 4, 4 * max_rpe, 4 * max_rpe + 4}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, false, 129, n, 256));
+        }
+    }
     // CUDA few-row MMQ for NVFP4 (also in the loop above): 8-bit src1 (by default and with GGML_PREC_Q8) from 7 tokens (DGX Spark: 9),
     // 4-bit src1 only with GGML_PREC_Q4, from 6 tokens (DGX Spark: 8), K = 8 units and not a multiple of 256
     for (int64_t n : {7, 8, 9, 21, 24}) {
@@ -2069,6 +2117,31 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 128, 8, false, 768, 64, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 64, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 512, 2048));
+    // 256 experts, 8 used, expert FFN 512 wide (Qwen3.5/4-35B-A3B shape): ~16 rows per expert at 512 tokens
+    for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
+        for (int bs : {128, 256, 512, 1024, 2048, 4096, 8192}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 512, bs, 2048));
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 256, 8, false, 2048, bs, 512));
+        }
+    }
+    // other MoE shapes, to check where few-rows-per-expert kernels stop paying off
+    for (int bs : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048));    // Qwen3-30B-A3B-like
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 160, 6, false, 1536, bs, 5120));   // DeepSeek-V2-like
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 8, 2, false, 14336, bs, 4096));    // Mixtral-like
+    }
+    // WHY: dense Q8_0 prompt-batch shapes of Qwen3.5/4-35B-A3B (4-stream hyper-connection mixers, shared expert, output
+    // projections). Each is a wide-M, short-K or narrow-M, long-K matmul at n = 512 tokens that stays far below the
+    // throughput of the big FFN matmul (12288 x 2048), so they are the reference shapes for judging tile/split-K choice.
+    for (int64_t n : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192,  n,  256, {1, 1}, {1, 1})); // HC up
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  260,  n, 8192, {1, 1}, {1, 1})); // HC down
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  512,  n, 2048, {1, 1}, {1, 1})); // shared expert
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048,  n,  512, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2048,  n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8192,  n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1})); // big FFN reference
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 64, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
 
