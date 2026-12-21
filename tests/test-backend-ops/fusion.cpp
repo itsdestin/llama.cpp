@@ -465,6 +465,170 @@ struct test_norm_scale : public test_case {
     }
 };
 
+// A fused chain must give the same bits as the same ops run one by one: fusion is meant to be invisible,
+// and some models amplify one ulp of rounding noise (Qwen4's KLD moved from 0 to 0.017 from a single fused
+// RMS_NORM + SCALE). The graph computes each chain twice. The second copy has an identity GET_ROWS in the
+// middle, which no backend fuses through, so its ops run separately. The output is
+// fused + (fused - separate) * 1e6: the CPU reference computes exactly `fused`, so the test fails if the
+// backend's two results differ by even one ulp.
+struct test_fusion_bit_exact : public test_case {
+    enum kind_t {
+        GDN_L2_NORM,   // RMS_NORM + SCALE: the q/k norm of gated delta net layers (build_gdn_l2_norm), on a strided view
+        NORM_MUL_ROPE, // RMS_NORM + MUL + ROPE (imrope) of the attention layers
+        MUL_MULTI_ADD, // the MoE weighted sum: MUL by the expert weights, then the ADD chain over the expert views
+                       // (head_dim = n_embd, n_heads = n_expert)
+        CONV_CONCAT,   // causal conv of a recurrent layer: CONCAT(state, x^T), CPY of its tail into a cell, SSM_CONV + SILU
+                       // (head_dim = conv width nc, n_heads = channels)
+        CONV_CONCAT_INPLACE, // the same, with the state being the cell it is written back to (as the recurrent cache does)
+    };
+    const kind_t kind;
+    const int64_t head_dim;
+    const int64_t n_heads;
+    const int64_t n_tokens;
+    const int64_t n_seqs;
+
+    std::string vars() override {
+        return VARS_TO_STR5(kind, head_dim, n_heads, n_tokens, n_seqs);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        switch (kind) {
+            case GDN_L2_NORM:   return "FUSION_EXACT_NORM_SCALE";
+            case NORM_MUL_ROPE: return "FUSION_EXACT_NORM_MUL_ROPE";
+            case CONV_CONCAT:   return "FUSION_EXACT_CONV_CONCAT";
+            case CONV_CONCAT_INPLACE: return "FUSION_EXACT_CONV_CONCAT_INPLACE";
+            default:            return "FUSION_EXACT_MUL_MULTI_ADD";
+        }
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_fusion_bit_exact(kind_t kind, int64_t head_dim, int64_t n_heads, int64_t n_tokens, int64_t n_seqs = 1)
+        : kind(kind), head_dim(head_dim), n_heads(n_heads), n_tokens(n_tokens), n_seqs(n_seqs) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // returns x unchanged, but as the result of an op that the backends don't fuse through
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_heads, kind == CONV_CONCAT || kind == CONV_CONCAT_INPLACE ? n_seqs : n_tokens);
+        ggml_set_name(ids, "ids");
+        auto barrier = [&](ggml_tensor * x) { return ggml_get_rows(ctx, x, ids); };
+
+        ggml_tensor * fused;
+        ggml_tensor * separate;
+        if (kind == GDN_L2_NORM) {
+            // q is a view into the wider conv output [q | k | v, n_tokens], as in the model
+            const int64_t channels = 3 * head_dim * n_heads;
+            ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, n_tokens);
+            ggml_tensor * q = ggml_view_4d(ctx, a, head_dim, n_heads, n_tokens, 1, head_dim * sizeof(float), a->nb[1], a->nb[1] * n_tokens, 0);
+            const float eps = 1e-6f / head_dim;
+            const float c   = 1.0f / sqrtf((float) head_dim);
+            fused    = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps), c);
+            separate = ggml_scale(ctx, barrier(ggml_rms_norm(ctx, q, eps)), c);
+        } else if (kind == CONV_CONCAT_INPLACE) {
+            // WHY: the real model reads the state from the recurrent cache cell and writes the new state to the same
+            // cell, so the op overwrites its own input; the other case never covers that. The cache row is copied
+            // per variant (an identical copy), so the fused and the separate graph start from the same state.
+            const int64_t nc = head_dim, nr = n_heads;
+            // cells are whole contiguous rows of the cache, `head` rows in, as build_conv_state_store lays them out
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * nr, n_seqs + 3);
+            ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nr, n_tokens, n_seqs);
+            ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, nr);
+            auto conv_step = [&](bool separate_ops) {
+                ggml_tensor * row   = ggml_dup(ctx, cache);
+                ggml_tensor * cell  = ggml_view_2d(ctx, row, (nc - 1) * nr, n_seqs, row->nb[1], 2 * row->nb[1]);
+                ggml_tensor * state = ggml_reshape_3d(ctx, cell, nc - 1, nr, n_seqs);
+                ggml_tensor * cat   = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
+                if (separate_ops) {
+                    cat = barrier(cat);
+                }
+                ggml_tensor * tail = ggml_view_3d(ctx, cat, nc - 1, nr, n_seqs, cat->nb[1], cat->nb[2], n_tokens * sizeof(float));
+                ggml_tensor * cp   = ggml_cpy(ctx, tail, cell);
+                ggml_tensor * conv = ggml_silu(ctx, ggml_ssm_conv(ctx, cat, w));
+                return ggml_concat(ctx, ggml_reshape_1d(ctx, conv, ggml_nelements(conv)),
+                                        ggml_reshape_1d(ctx, ggml_cont(ctx, cp), ggml_nelements(cp)), 0);
+            };
+            fused    = conv_step(false);
+            separate = conv_step(true);
+        } else if (kind == CONV_CONCAT) {
+            // as build_conv_state_at: the new state is the tail of CONCAT(state, x^T), copied into a cell that
+            // sits at an unaligned offset inside a wider recurrent row
+            const int64_t nc = head_dim, nr = n_heads;
+            ggml_tensor * state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nc - 1, nr, n_seqs);
+            ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, nr, n_tokens, n_seqs);
+            ggml_tensor * w     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nc, nr);
+            auto conv_step = [&](bool separate_ops) {
+                ggml_tensor * row  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (nc - 1) * nr + 7, n_seqs);
+                ggml_tensor * cat  = ggml_concat(ctx, state, ggml_transpose(ctx, x), 0);
+                if (separate_ops) {
+                    cat = barrier(cat);
+                }
+                ggml_tensor * tail = ggml_view_3d(ctx, cat, nc - 1, nr, n_seqs, cat->nb[1], cat->nb[2], n_tokens * sizeof(float));
+                ggml_tensor * cell = ggml_view_2d(ctx, row, (nc - 1) * nr, n_seqs, row->nb[1], 3 * sizeof(float));
+                ggml_tensor * cp   = ggml_cpy(ctx, tail, cell);
+                ggml_tensor * conv = ggml_silu(ctx, ggml_ssm_conv(ctx, cat, w));
+                return ggml_concat(ctx, ggml_reshape_1d(ctx, conv, ggml_nelements(conv)),
+                                        ggml_reshape_1d(ctx, ggml_cont(ctx, cp), ggml_nelements(cp)), 0);
+            };
+            fused    = conv_step(false);
+            separate = conv_step(true);
+        } else if (kind == MUL_MULTI_ADD) {
+            // as build_moe_ffn: experts * weights, a view per expert, summed in expert order
+            ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_heads, n_tokens);
+            ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_heads, n_tokens);
+            auto weighted_sum = [&](bool separate_ops) {
+                ggml_tensor * p = ggml_mul(ctx, x, w);
+                if (separate_ops) {
+                    p = barrier(p);
+                }
+                ggml_tensor * sum = nullptr;
+                for (int64_t j = 0; j < n_heads; ++j) {
+                    ggml_tensor * e = ggml_view_2d(ctx, p, head_dim, n_tokens, p->nb[2], j * p->nb[1]);
+                    sum = sum ? ggml_add(ctx, sum, e) : e;
+                }
+                return sum;
+            };
+            fused    = weighted_sum(false);
+            separate = weighted_sum(true);
+        } else {
+            ggml_tensor * a   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, head_dim, n_heads, n_tokens);
+            ggml_tensor * w   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+            ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * n_tokens);
+            ggml_set_name(pos, "pos");
+            const int n_dims = (int) head_dim / 4;
+            int sections[4] = { n_dims / 6 + 1, n_dims / 6 + 1, n_dims / 2 - 2 * (n_dims / 6 + 1), 0 };
+            auto rope = [&](ggml_tensor * x) {
+                return ggml_rope_multi(ctx, x, pos, nullptr, n_dims, sections, GGML_ROPE_TYPE_IMROPE, 0, 1e7f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            };
+            fused    = rope(ggml_mul(ctx, ggml_rms_norm(ctx, a, 1e-6f), w));
+            separate = rope(barrier(ggml_mul(ctx, ggml_rms_norm(ctx, a, 1e-6f), w)));
+        }
+        ggml_tensor * out = ggml_add(ctx, fused, ggml_scale(ctx, ggml_sub(ctx, fused, separate), 1e6f));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "ids") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = i % n_heads; // row i of every token: the identity
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "pos") == 0) {
+                // positions of a few hundred tokens, so the rope angles reach a few hundred radians as in real use
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = 100 + rand() % 512;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD (+ GGML_OP_MUL)
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
@@ -4319,6 +4483,40 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     } // view test
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
+
+    for (int64_t n_tokens : { 1, 4, 33 }) {
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::GDN_L2_NORM, 128, 16, n_tokens));
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::NORM_MUL_ROPE, 256, 16, n_tokens));
+    }
+    for (int64_t n_tokens : { 1, 3, 5, 37, 512 }) {
+        for (int64_t nc : { 4, 3 }) {
+            for (int64_t n_seqs : { 1, 2 }) {
+                test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT, nc, 8192, n_tokens, n_seqs));
+            }
+        }
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT, 4, 100, n_tokens)); // channels not a multiple of the block
+    }
+    // WHY: the state overwritten in place (as the recurrent cache is), widths up to the fusion's limit of 9 and one past
+    // it (unfused), tokens below/at/above the 16-token tile and the conv width, channels on and off the 32-wide tile
+    for (int64_t nc : { 2, 4, 9, 10 }) {
+        for (int64_t n_tokens : { 1, 3, 8, 16, 17, 37, 512 }) {
+            for (int64_t n_seqs : { 1, 3 }) {
+                for (int64_t nr : { 33, 1024 }) {
+                    test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT_INPLACE, nc, nr, n_tokens, n_seqs));
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT_INPLACE, 4, 8192, 512, 2));
+    test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT, 9, 100, 17, 2));
+    test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::CONV_CONCAT, 10, 100, 17, 2));
+    for (int64_t n_tokens : { 1, 5, 37, 512 }) {
+        for (int64_t n_expert : { 2, 3, 8, 10, 11 }) {
+            test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::MUL_MULTI_ADD, 2048, n_expert, n_tokens));
+        }
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::MUL_MULTI_ADD, 100, 8, n_tokens)); // n_embd not a multiple of the block size
+        test_cases.emplace_back(new test_fusion_bit_exact(test_fusion_bit_exact::MUL_MULTI_ADD, 257, 8, n_tokens)); // one past a block
+    }
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
