@@ -1250,6 +1250,15 @@ void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subctx) {
         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
     }
 
+    // WHY (decoverlap experiment): GGML_VK_BARRIER_MODE=1 uses a compute-to-compute barrier with only shader access bits,
+    // 2 keeps both stages but drops the transfer access bits. Not correct when copies/fills share the command buffer.
+    static const int barrier_mode = getenv("GGML_VK_BARRIER_MODE") ? atoi(getenv("GGML_VK_BARRIER_MODE")) : 0;
+    if (barrier_mode && !transfer_queue) {
+        const vk::PipelineStageFlags st = barrier_mode == 1 ? vk::PipelineStageFlags(vk::PipelineStageFlagBits::eComputeShader) : subctx->p->q->stage_flags;
+        subctx->s->buffer->buf.pipelineBarrier(st, st, {},
+            { { { vk::AccessFlagBits::eShaderWrite }, { vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite } } }, {}, {});
+        return;
+    }
     subctx->s->buffer->buf.pipelineBarrier(
         subctx->p->q->stage_flags,
         subctx->p->q->stage_flags,
@@ -14798,7 +14807,8 @@ void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subct
 }
 
 // Whether node overlaps in memory with any of unsynced_nodes (the nodes since the last barrier).
-bool ggml_vk_overlaps_unsynced(const ggml_tensor * node, const std::vector<const ggml_tensor *> & unsynced_nodes) {
+// The _hit form also says which unsynced node it overlapped (for the sync logger).
+static bool ggml_vk_overlaps_unsynced_hit(const ggml_tensor * node, const std::vector<const ggml_tensor *> & unsynced_nodes, const ggml_tensor ** hit) {
     if (unsynced_nodes.size() == 0) {
         return false;
     }
@@ -14815,11 +14825,15 @@ bool ggml_vk_overlaps_unsynced(const ggml_tensor * node, const std::vector<const
 
             if ((o_base <= n_base && n_base < o_base + o_size) ||
                 (n_base <= o_base && o_base < n_base + n_size)) {
+                if (hit) { *hit = other; }  // WHY (decoverlap instrumentation): name the node that forced a barrier
                 return true;
             }
         }
     }
     return false;
+}
+bool ggml_vk_overlaps_unsynced(const ggml_tensor * node, const std::vector<const ggml_tensor *> & unsynced_nodes) {
+    return ggml_vk_overlaps_unsynced_hit(node, unsynced_nodes, nullptr);
 }
 
 bool ggml_vk_add_rms_partials(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int node_idx,
@@ -14881,6 +14895,7 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         // outside of this logic. When a node uses one of the prealloc buffers for something like
         // dequantization or split_k, additional synchronization is needed between those passes.
         bool need_sync = false;
+        const ggml_tensor * sync_hit = nullptr; const char * sync_kind = ""; const ggml_tensor * sync_cur = nullptr;
 
         // A source computed inside this fusion (or a view of one) needs no synchronization.
         auto const internal = [&](const ggml_tensor * src) {
@@ -14902,17 +14917,15 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
             // If the node actually writes to memory, then check if it needs to sync
             if (ctx->fused_ops_write_mask & (1 << i)) {
-                if (ggml_vk_overlaps_unsynced(cur_node, ctx->unsynced_nodes_read) || ggml_vk_overlaps_unsynced(cur_node, ctx->unsynced_nodes_written)) {
-                    need_sync = true;
-                    break;
-                }
+                if (ggml_vk_overlaps_unsynced_hit(cur_node, ctx->unsynced_nodes_read, &sync_hit)) { need_sync = true; sync_kind = "WAR"; sync_cur = cur_node; break; }
+                if (ggml_vk_overlaps_unsynced_hit(cur_node, ctx->unsynced_nodes_written, &sync_hit)) { need_sync = true; sync_kind = "WAW"; sync_cur = cur_node; break; }
             }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
                 if (!cur_node->src[j] || internal(cur_node->src[j])) {
                     continue;
                 }
-                if (ggml_vk_overlaps_unsynced(cur_node->src[j], ctx->unsynced_nodes_written)) {
-                    need_sync = true;
+                if (ggml_vk_overlaps_unsynced_hit(cur_node->src[j], ctx->unsynced_nodes_written, &sync_hit)) {
+                    need_sync = true; sync_kind = "RAW"; sync_cur = cur_node;
                     break;
                 }
             }
@@ -14924,9 +14937,22 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             need_sync = true;
         }
 
+        // WHY (decoverlap ablation, output is garbage, speed bound only): GGML_VK_ABL_KEEP_EVERY=N keeps only every Nth
+        // graph barrier (0 = none) to measure how much time the dependency barriers cost.
+        static const int abl_keep_every = getenv("GGML_VK_ABL_KEEP_EVERY") ? atoi(getenv("GGML_VK_ABL_KEEP_EVERY")) : 1;
+        static uint64_t abl_counter = 0;
+        if (need_sync && abl_keep_every != 1) {
+            const bool keep = abl_keep_every > 1 && (abl_counter++ % abl_keep_every) == 0;
+            if (!keep) {
+                ctx->unsynced_nodes_written.clear();
+                ctx->unsynced_nodes_written_expensive.clear();
+                ctx->unsynced_nodes_read.clear();
+                need_sync = false;
+            }
+        }
         if (need_sync) {
             if (vk_enable_sync_logger) {
-                std::cerr <<  "sync" << std::endl;
+                std::cerr <<  "sync " << sync_kind << " " << (sync_cur ? ggml_op_name(sync_cur->op) : "?") << " after " << (sync_hit ? ggml_op_name(sync_hit->op) : "?") << std::endl;
             }
             ctx->unsynced_nodes_written.clear();
             ctx->unsynced_nodes_written_expensive.clear();
@@ -14965,6 +14991,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         for (int i = 0; i < ctx->num_additional_fused_ops + 1; ++i) {
             auto *n = cgraph->nodes[node_idx + i];
             std::cerr << node_idx + i << " " << ggml_op_name(n->op) << " " <<  n->name;
+            {   // WHY (decoverlap instrumentation): group head, written and read base tensors, so true dependencies can be rebuilt offline
+                auto base = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+                std::cerr << " @G" << node_idx << " @W" << (const void *) base(n);
+                for (int sidx = 0; sidx < GGML_MAX_SRC; ++sidx) { if (n->src[sidx]) { std::cerr << " @R" << (const void *) base(n->src[sidx]); } }
+                std::cerr << " @END";
+            }
             if (n->op == GGML_OP_GLU) {
                 std::cerr << " " << ggml_glu_op_name(ggml_get_glu_op(n)) << " " << (n->src[1] ? "split" : "single") << " ";
             }
@@ -17859,6 +17891,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             for (int i = 1; i < ctx->query_idx; i++) {
                 auto node = ctx->query_nodes[i];
                 auto name = ctx->query_fusion_names[i];
+                if (getenv("GGML_VK_INTERVAL_DUMP")) {
+                    // WHY (decoverlap instrumentation): solo (serialized) time of each dispatch, keyed by head-node name
+                    std::cerr << "SN " << node->name << " " << uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod) << "\n";
+                }
                 ctx->perf_logger->log_timing(node, name, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
             }
         } else {
@@ -17877,6 +17913,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     node_idx += ctx->query_fusion_node_count[node_idx];
                 }
                 prev_node_idx = cur_node_idx;
+                if (getenv("GGML_VK_INTERVAL_DUMP")) {
+                    // WHY (decoverlap instrumentation): one line per barrier interval = GPU time (ns), dispatch count, op names.
+                    std::cerr << "IV " << i << " " << uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod) << " " << nodes.size();
+                    for (size_t q = 0; q < nodes.size(); ++q) {
+                        std::cerr << " " << (names[q] ? names[q] : ggml_op_name(nodes[q]->op)) << "[" << nodes[q]->name << "]";
+                    }
+                    std::cerr << "\n";
+                }
                 ctx->perf_logger->log_timing(nodes, names, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
             }
         }
