@@ -2697,7 +2697,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     ggml_backend_t  state_backend = nullptr;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
-        if (state_src->ev_h_nextn_written_recorded) {
+        if (state_src->ev_h_nextn_written_recorded && state_backend) {
+            // WHY: a device-side wait instead of a host wait. The host used to block here until the target batch had
+            // finished, so the GPU sat idle while the host built and submitted the MTP graph after every prefill ubatch
+            // (MTP-on prompt reading ran 10-12% slower than MTP-off, the MTP graph itself costs ~4%). With the wait queued
+            // on the device, the MTP graph is built and submitted while the target batch still runs and starts the moment
+            // it ends. This is the same pattern as the ev_layer_inp_read wait below, in the other direction.
+            ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+        } else if (state_src->ev_h_nextn_written_recorded) {
             ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
         } else {
             state_src->synchronize();
