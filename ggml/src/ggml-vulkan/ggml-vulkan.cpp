@@ -3677,6 +3677,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         rm_stdq = 2;
         rm_stdq_int = 2;
     }
+    // EXPERIMENT (vk-decmv, temporary): sweep knobs for rows per workgroup
+    if (getenv("XV_RM_STDQ")) rm_stdq = atoi(getenv("XV_RM_STDQ"));
+    if (getenv("XV_RM_KQ"))   rm_kq   = atoi(getenv("XV_RM_KQ"));
+    if (getenv("XV_RM_KQ_INT"))   rm_kq_int   = atoi(getenv("XV_RM_KQ_INT"));
+    if (getenv("XV_RM_STDQ_INT")) rm_stdq_int = atoi(getenv("XV_RM_STDQ_INT"));
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
     auto const &rm_id = [&](uint32_t rows) {
@@ -3684,6 +3689,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) {
             return 4u;
         }
+        if (getenv("XV_RM_ID")) return (uint32_t) atoi(getenv("XV_RM_ID")) * rows / (rows ? rows : 1);
         return is_rdna3_or_4 ? 4u : rows;
     };
     uint32_t rm_iq = 2 * rm_kq;
@@ -6804,6 +6810,12 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
     return ctx->device->pipeline_dequant[type];
 }
 
+// EXPERIMENT (vk-decmv, temporary): env knobs to sweep the workgroup-size choice and the n>1 kernel choice.
+static uint32_t xenv(const char * name, uint32_t def) {
+    const char * v = getenv(name);
+    return v ? (uint32_t) atoi(v) : def;
+}
+
 static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t num_cols, uint32_t m, uint32_t k) {
     VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
@@ -6884,6 +6896,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         }
     }
 
+    if (ctx->device->vendor_id == VK_VENDOR_ID_AMD) {
+        static const uint32_t xm = xenv("XV_LARGE_M", 0), xk = xenv("XV_LARGE_K", 1024), xmk = xenv("XV_LARGE_MINM", 0);
+        if (m <= xm && m >= xmk && k >= xk) dmmv_wg = DMMV_WG_SIZE_LARGE;
+    }
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
@@ -6973,6 +6989,10 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
         }
     }
 
+    if (ctx->device->vendor_id == VK_VENDOR_ID_AMD) {
+        static const uint32_t xm = xenv("XV_ID_LARGE_M", 0), xk = xenv("XV_ID_LARGE_K", 256);
+        if (m <= xm && k >= xk) dmmv_wg = DMMV_WG_SIZE_LARGE;
+    }
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
@@ -8072,6 +8092,9 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
 
     // MMVQ is generally good for batches
     if (n > 1) {
+        if (device->vendor_id == VK_VENDOR_ID_AMD && xenv("XV_NO_MMVQ_N", 0) && n <= xenv("XV_NO_MMVQ_N", 0)) {
+            return false;
+        }
         return true;
     }
 
