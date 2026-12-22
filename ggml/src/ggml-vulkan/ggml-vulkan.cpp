@@ -10214,8 +10214,14 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
     ggml_vk_sync_buffers(ctx, subctx);
 
-    const uint64_t x_range = qx_needs_dequant ? x_sz : ggml_nbytes(src0);
+    uint64_t x_range = qx_needs_dequant ? x_sz : ggml_nbytes(src0);
     const uint64_t y_range = (qy_needs_dequant || quantize_y) ? y_sz : ggml_nbytes(src1);
+    // WHY: the q6_K row-per-lane kernel reads whole dwords and q6_K blocks are 210 bytes, so with an odd block count the
+    // last weight row ends half way into a dword. Bind the whole dword (the buffer is padded past the tensor) so that a
+    // driver that bounds-checks the range cannot return zero for the last block's scale.
+    if (pipeline == ctx->device->pipeline_mmid_rows[GGML_TYPE_Q6_K]) {
+        x_range = std::min<uint64_t>(ggml_vk_align_size(x_range, 4), d_X->size - x_buf_offset);
+    }
 
     if (quantize_y_fp8) {
         stride_batch_y = fp8_stride * fp8_cols;
@@ -17671,7 +17677,8 @@ static int ggml_vk_gdn_cache_cpy(const ggml_backend_vk_context * ctx, const stru
         if (n->op == GGML_OP_VIEW && n->src[0] == gdn) {
             // the views of the gdn output: the scores end where the tail begins, the tail view is the one we want
             if (n->view_offs + ggml_nbytes(n) > tail_off) {
-                if (tail_view != nullptr || n->view_offs != tail_off) {
+                // WHY OUTPUT: the tail of dst is left unwritten, so nobody may ask for it
+                if (tail_view != nullptr || n->view_offs != tail_off || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
                     return -1;
                 }
                 tail_view = n;
@@ -17851,6 +17858,21 @@ static vk_ssm_conv_concat_match ggml_vk_match_ssm_conv_concat(const ggml_backend
         }
     }
     if (cpy_off < 0 || conv_off < 0) {
+        return m;
+    }
+    // WHY: the fused op never writes the CONCAT, so nothing but the CPY may read its tail view (the use count above
+    // only covers direct readers of the CONCAT), and nobody may ask for that view as an output.
+    const ggml_tensor * tail = cgraph->nodes[node_idx + cpy_off]->src[0];
+    if (tail->flags & GGML_TENSOR_FLAG_OUTPUT) {
+        return m;
+    }
+    int tail_readers = 0;
+    for (int j = node_idx + 1; j < cgraph->n_nodes; ++j) {
+        for (const ggml_tensor * src : cgraph->nodes[j]->src) {
+            tail_readers += src == tail;
+        }
+    }
+    if (tail_readers != 1) {
         return m;
     }
     m.len = last + 1;

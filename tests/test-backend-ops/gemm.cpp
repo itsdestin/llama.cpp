@@ -1375,6 +1375,8 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
         // 64 experts, 3 tokens x 2 used: at most 6 experts get rows, the others are empty
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 2, false, 130, 3, 512));
+        // odd experts x odd M x one block per row: q6_K weights then end half way into a dword
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 7, 3, false, 127, 9, 256));
         // nearly all ids hit the same expert (several full tiles for one expert, the rest empty), and skipped ids
         test_cases.emplace_back(new test_mul_mat_id_dup(type_a, GGML_TYPE_F32, 32, 4, false, 130, 37, 512));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, false, 130, 21, 512, 0, false, true));
