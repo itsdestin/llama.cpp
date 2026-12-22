@@ -335,8 +335,10 @@ double nmse(const float * a, const float * b, size_t n) {
     double mse_a_0 = 0.0;
 
     for (size_t i = 0; i < n; i++) {
-        float a_i = a[i];
-        float b_i = b[i];
+        // double: a backend that writes garbage can produce values near FLT_MAX, whose float squares are inf, and the
+        // resulting inf/inf = NaN is never greater than the allowed error, so the test passed
+        const double a_i = a[i];
+        const double b_i = b[i];
 
         mse_a_b += (a_i - b_i) * (a_i - b_i);
         mse_a_0 += a_i * a_i;
