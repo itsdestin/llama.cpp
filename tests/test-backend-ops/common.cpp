@@ -340,6 +340,11 @@ double nmse(const float * a, const float * b, size_t n) {
         const double a_i = a[i];
         const double b_i = b[i];
 
+        // equal infinities are a correct element, but inf - inf = NaN would make the whole tensor pass
+        if (std::isinf(a_i) && a_i == b_i) {
+            continue;
+        }
+
         mse_a_b += (a_i - b_i) * (a_i - b_i);
         mse_a_0 += a_i * a_i;
     }
