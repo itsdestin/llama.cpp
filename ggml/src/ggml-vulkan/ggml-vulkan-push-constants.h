@@ -958,6 +958,16 @@ struct vk_op_ssm_conv_push_constants {
     uint32_t nc, ncs, nr, n_t, n_s;
 };
 
+struct vk_op_ssm_conv_concat_push_constants {
+    uint32_t s_nb1, s_nb2;
+    uint32_t x_nb0, x_nb1, x_nb2;
+    uint32_t w_nb1;
+    uint32_t cell_nb1;
+    uint32_t d_nb1, d_nb2;
+    uint32_t nc, nr, n_t, n_s;
+    uint32_t s_offset, x_offset, w_offset, cell_offset, d_offset;
+};
+
 struct vk_op_conv2d_push_constants {
     uint32_t Cout;
     uint32_t Cin;
@@ -1212,6 +1222,14 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.p_offset = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
     p.c_offset = src3 ? get_misalign_bytes(ctx, src3) / ggml_type_size(src3->type) : 0;
     p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_ssm_conv_concat_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    p.s_offset    = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    p.x_offset    = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
+    p.w_offset    = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
+    p.cell_offset = get_misalign_bytes(ctx, src3) / ggml_type_size(src3->type);
+    p.d_offset    = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
 }
 
 // the fifth source, extra, comes from dst

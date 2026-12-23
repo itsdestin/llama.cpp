@@ -4703,7 +4703,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                 test_cases.emplace_back(new test_ssm_conv_concat_fusion(
                     GGML_TYPE_F32, 4, 144, n_t, 2, use_silu, has_state_cpy));
             }
-            for (int64_t d_conv : {3, 5}) {
+            for (int64_t d_conv : {2, 3, 5, 9}) {
                 for (int64_t n_t : {1, 2, 64}) {
                     test_cases.emplace_back(new test_ssm_conv_concat_fusion(
                         GGML_TYPE_F32, d_conv, 256, n_t, 1, use_silu, has_state_cpy));
