@@ -6,6 +6,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : enable
 
@@ -39,6 +40,7 @@ layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32
 #endif
 layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+layout (binding = 2) writeonly buffer D_V4 {D_TYPE_VEC4 data_d_v4[];};
 
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
@@ -481,14 +483,46 @@ void main() {
 #else
     const uint offsets = batch_idx * p.batch_stride_d + ik * p.batch_stride_d * p.num_batches;
 
+    // A lane holds every other row of one column. Swap half with the partner lane, to store 8 contiguous rows as 2 vec4.
+    // RDNA4 has a different lane layout.
+    const bool vec_ok = ((p.stride_d | p.batch_stride_d) & 3u) == 0u;
+    const uint row_half = gl_SubgroupInvocationID / TN;
+
     [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
         [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
             const uint tile_idx = r * cms_per_col + c;
-            [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
-                const uint row_g = dr + r * TM + cm_elem_row(e);
-                const uint col_g = dc + c * TN + elem_col0;
-                if (row_g < p.M && col_g < p.N) {
-                    data_d[offsets + col_g * p.stride_d + row_g] = FLOAT_TO_D(apply_weight_scale(sums[tile_idx * CM_ELEMS + e], row_g, 0));
+            const uint col_g = dc + c * TN + elem_col0;
+            const uint row0 = dr + r * TM;
+#if !defined(DATA_D_BF16)
+            if (vec_ok && DEVICE_ARCH != VK_ARCH_AMD_RDNA4 && TM == 16 && TN == 16 && CM_ELEMS == 8 && row0 + TM <= p.M) {
+                // the branch is uniform. The lane holds rows row_half + 2e, after the swap it holds rows 8 * row_half + e.
+                const bool upper = row_half != 0u;
+                float recv[4];
+                [[unroll]] for (uint j = 0; j < 4; j++) {
+                    const float send = upper ? float(sums[tile_idx * CM_ELEMS + j]) : float(sums[tile_idx * CM_ELEMS + 4 + j]);
+                    recv[j] = subgroupShuffleXor(send, TN);
+                }
+                vec4 lo, hi;
+                if (!upper) {
+                    lo = vec4(sums[tile_idx * CM_ELEMS + 0], recv[0], sums[tile_idx * CM_ELEMS + 1], recv[1]);
+                    hi = vec4(sums[tile_idx * CM_ELEMS + 2], recv[2], sums[tile_idx * CM_ELEMS + 3], recv[3]);
+                } else {
+                    lo = vec4(recv[0], sums[tile_idx * CM_ELEMS + 4], recv[1], sums[tile_idx * CM_ELEMS + 5]);
+                    hi = vec4(recv[2], sums[tile_idx * CM_ELEMS + 6], recv[3], sums[tile_idx * CM_ELEMS + 7]);
+                }
+                if (col_g < p.N) {
+                    const uint base = (offsets + col_g * p.stride_d + row0 + row_half * CM_ELEMS) / 4u;
+                    data_d_v4[base]      = lo;
+                    data_d_v4[base + 1u] = hi;
+                }
+            } else
+#endif
+            {
+                [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
+                    const uint row_g = dr + r * TM + cm_elem_row(e);
+                    if (row_g < p.M && col_g < p.N) {
+                        data_d[offsets + col_g * p.stride_d + row_g] = FLOAT_TO_D(apply_weight_scale(sums[tile_idx * CM_ELEMS + e], row_g, 0));
+                    }
                 }
             }
         }
