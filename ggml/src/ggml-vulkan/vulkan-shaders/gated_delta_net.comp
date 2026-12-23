@@ -63,6 +63,9 @@ layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
 layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
 
+// recurrent cache, written instead of the tail of dst when keep bit 1 is set
+layout(binding = 11)          buffer CacheBuf { FLOAT_TYPE data_cache[]; };
+
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared FLOAT_TYPE temp[SUBGROUP_SIZE];
 
@@ -176,7 +179,7 @@ void main() {
             }
         }
 
-        if (keep != 0) {
+        if ((keep & 1u) != 0) {
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
                 data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
             }
@@ -252,9 +255,15 @@ void main() {
     }
 
     // replay with keep: the state output is the state after the replay
-    if (K == 1u && !(REPLAY != 0 && keep != 0)) {
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+    if (K == 1u && !(REPLAY != 0 && (keep & 1u) != 0)) {
+        if ((keep & 2u) != 0) {
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                data_cache[state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            }
+        } else {
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            }
         }
     }
 }

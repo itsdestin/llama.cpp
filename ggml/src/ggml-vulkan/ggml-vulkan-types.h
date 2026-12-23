@@ -1621,6 +1621,9 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // GATED_DELTA_NET writes its state to this cache view, the CPY in skipped_nodes is not run
+    const ggml_tensor * fused_gdn_cache {};
+    std::vector<const ggml_tensor *> skipped_nodes;
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
     vk_moe_fusion fused_moe {VK_MOE_NONE};
 
