@@ -51,7 +51,8 @@ const uint32_t D_pad = HSK_pad > HSV_pad ? HSK_pad : HSV_pad;
 
 // Flipped coopmat1 FA: each group of FL_SPLIT subgroups owns 16 Q rows. K/V tiles are either
 // staged once per workgroup in LDS or, with FLIP_DIRECT, loaded by each subgroup from global memory.
-// Requires gqa_ratio == 1, f16/bf16 K/V, HSK/HSV multiples of 8, Br * FL_SPLIT == row_split * 16.
+// Requires f16/bf16 K/V, HSK/HSV multiples of 8, Br * FL_SPLIT == row_split * 16.
+// GQA (gqa_ratio > 1) needs FL_SPLIT == 1. Tile rows are then GQA_TOK query tokens x gqa_ratio heads.
 // FA_FP8: e4m3 K/V, HSK/HSV multiples of 16. Q is quantized per row, P is prescaled.
 // K is staged per workgroup (a direct e4m3 K load touches 16 rows), V is loaded with FLIP_DIRECT.
 
@@ -181,9 +182,9 @@ uint32_t fl_mask_bits(const uint32_t j) {
     return (fl_mo_word >> ((j % 16) * 2)) & 0x3;
 }
 
-uint32_t fl_next_tile(uint32_t j) {
+uint32_t fl_next_tile(uint32_t j, const uint32_t j_step) {
     while (j < end_j && fl_mask_bits(j) == MASK_OPT_ALL_NEG_INF) {
-        ++j;
+        j += j_step;
     }
     return j;
 }
@@ -364,6 +365,17 @@ void fl_rescale(inout coopmat<ACC_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAc
     coopMatLoad(o, sshf, ss_base, fl_sstride, gl_CooperativeMatrixLayoutRowMajor);
 }
 
+// query token, head and validity of tile row r
+uint32_t fl_row_token(const uint32_t r) {
+    return p.gqa_ratio > 1 ? row_tok(r) : r;
+}
+uint32_t fl_row_head(const uint32_t r) {
+    return p.gqa_ratio > 1 ? row_head(r) : iq2;
+}
+bool fl_row_valid(const uint32_t r) {
+    return p.gqa_ratio > 1 ? row_valid(r) : r < N;
+}
+
 void main() {
     init_indices();
 
@@ -398,12 +410,11 @@ void main() {
     const uint32_t ss_base = sg * 16 * fl_sstride;
     const uint32_t a_base = sg * 16 * fl_astride;
 
-    const uint32_t q_offset = (iq2 * p.nb02 + iq3 * p.nb03) / 4;
-
     // Q (scaled) -> coopmat A registers, staged through this subgroup's A slab
     coopmat<FL_A_TYPE, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> Qa[KT];
 #if defined(FA_FP8)
     // each row is scaled to the e4m3 range, qs restores the scores
+    const uint32_t q_offset = (iq2 * p.nb02 + iq3 * p.nb03) / 4;
     const uint32_t q_row = q_offset / 4 + myrow * p.nb01 / 4 + lc * (FL_OCPL / 4);
     float q_amax = 0.0;
     [[unroll]] for (uint32_t d = 0; d < HSK / 16; ++d) {
@@ -444,8 +455,9 @@ void main() {
             const uint32_t d = (dh * KT + dbase) * 4 + dv;
             if (r < 16) {
                 FLOAT_TYPEV4 val = FLOAT_TYPEV4(0);
-                if (d < HSK / 4 && row0 + r < N) {
-                    val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + (row0 + r) * p.nb01 / 4 + d] * p.scale);
+                if (d < HSK / 4 && fl_row_valid(row0 + r)) {
+                    const uint32_t q_offset = (fl_row_head(row0 + r) * p.nb02 + iq3 * p.nb03) / 4;
+                    val = FLOAT_TYPEV4(data_qv4[q_offset / 4 + fl_row_token(row0 + r) * p.nb01 / 4 + d] * p.scale);
                 }
                 fl_store_a(a_base + r * fl_astride, dv, val);
             }
@@ -470,7 +482,7 @@ void main() {
 
     float slope_v = 1.0;
     if (p.max_bias > 0.0f) {
-        slope_v = float(perElemOpComputeSlope(0, 0, ACC_TYPE(0), iq2));
+        slope_v = float(perElemOpComputeSlope(myrow, 0, ACC_TYPE(0), iq2));
     }
 
     const uint32_t k_offset = (ik2 * p.nb12 + ik3 * p.nb13) / FaBlockBytesK;
@@ -485,15 +497,27 @@ void main() {
         fl_mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
     }
 
+    // K/V row lists end in masked padding: take every k_num-th block, so all split-K workgroups get live blocks
+    uint32_t j_step = 1;
+    if (KV_INTERLEAVE && USE_KV_ROWS && p.gqa_ratio > 1 && p.k_num > 1) {
+        start_j = split_k_index;
+        end_j = CEIL_DIV(KV, Bc);
+        j_step = p.k_num;
+    }
+
+    // GQA rows use the mask row of their token
+    const bool has_mask_row = p.gqa_ratio > 1 ? row_valid(myrow) : myrow < p.nem1;
+    const uint32_t mask_row = p.gqa_ratio > 1 ? min(row_tok(myrow), p.nem1 - 1) : myrow;
+
 #if defined(FA_FP8)
     // every subgroup takes part in the K staging barriers
-    uint32_t j = fl_next_tile(start_j);
+    uint32_t j = fl_next_tile(start_j, j_step);
     if (j < end_j) {
         fl_load_k8(j, k_offset);
     }
 #else
     // with FL_SPLIT > 1 the loop has workgroup barriers, so all subgroups run it
-    uint32_t j = (FLIP_DIRECT && FL_SPLIT == 1 && row0 >= N) ? end_j : fl_next_tile(start_j);
+    uint32_t j = (FLIP_DIRECT && FL_SPLIT == 1 && row0 >= N) ? end_j : fl_next_tile(start_j, j_step);
 #endif
     if (!FLIP_DIRECT && !FL_NOPF && j < end_j) {
         fl_load_tile(j, k_offset, v_offset);
@@ -501,7 +525,7 @@ void main() {
 
     [[dont_unroll]]
     while (j < end_j) {
-        const uint32_t jn = fl_next_tile(j + 1);
+        const uint32_t jn = fl_next_tile(j + j_step, j_step);
         const uint32_t mask_bits = fl_mask_bits(j);
         const uint32_t col0 = j * Bc + lc * FL_CPL;
         const uint32_t valid_cols = KV_bounds_check ? min(FL_CPL, KV - min(KV, col0)) : FL_CPL;
@@ -532,7 +556,7 @@ void main() {
         }
         {
             uint32_t bq, bh;
-            if (USE_BIAS && myrow < p.nem1 && fa_bias_row(rg * 16 + lr, bq, bh)) {
+            if (USE_BIAS && has_mask_row && fa_bias_row(rg * 16 + lr, bq, bh)) {
                 const uint32_t ioff = bq * p.KV + col0;
                 const uint32_t toff = (bq * p.neq2 + bh) * BiasBins;
                 uint32_t bin[FL_CPL];
@@ -609,8 +633,8 @@ void main() {
             }
         }
 
-        if (MASK_ENABLE && (mask_bits != MASK_OPT_ALL_ZERO || USE_BIAS) && myrow < p.nem1) {
-            const uint32_t moff = m_offset + myrow * KV + col0;
+        if (MASK_ENABLE && (mask_bits != MASK_OPT_ALL_ZERO || USE_BIAS) && has_mask_row) {
+            const uint32_t moff = m_offset + mask_row * KV + col0;
             if (!USE_BIAS || mask_bits != MASK_OPT_ALL_ZERO) {
                 [[unroll]] for (uint32_t k = 0; k < FL_CPL; ++k) {
                     if (k < valid_cols) {
@@ -750,16 +774,19 @@ void main() {
 
     float oscale = 1.0;
     uint32_t o_row_offset;
+    const bool row_ok = fl_row_valid(orow);
+    const uint32_t token = row_ok ? fl_row_token(orow) : 0;
+    const uint32_t head = fl_row_head(orow);
     if (p.k_num > 1) {
-        o_row_offset = HSV * p.ne1 * (split_k_index + p.k_num * (orow + p.ne2 * iq3)) / 4 + iq2 * HSV / 4;
-        if (myrow < N && lc == 0) {
-            const uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (myrow + p.ne2 * iq3));
-            data_o[lm_offset + iq2] = D_TYPE(L);
-            data_o[lm_offset + p.ne1 + iq2] = D_TYPE(M);
+        o_row_offset = HSV * p.ne1 * (split_k_index + p.k_num * (token + p.ne2 * iq3)) / 4 + head * HSV / 4;
+        if (fl_row_valid(myrow) && lc == 0) {
+            const uint32_t lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (fl_row_token(myrow) + p.ne2 * iq3));
+            data_o[lm_offset + fl_row_head(myrow)] = D_TYPE(L);
+            data_o[lm_offset + p.ne1 + fl_row_head(myrow)] = D_TYPE(M);
         }
     } else {
         if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
-            const float sink = float(perElemOpGetSink(0, 0u, ACC_TYPE(0), iq2));
+            const float sink = float(perElemOpGetSink(myrow, 0u, ACC_TYPE(0), iq2));
             float ms = 1.0f;
             float vs = 1.0f;
             if (sink > M) {
@@ -779,7 +806,7 @@ void main() {
             barrier();
             oscale = fl_rowsh[rg * 16 + olr];
         }
-        o_row_offset = (iq3 * p.ne2 * p.ne1 * HSV + iq2 * HSV + orow * p.ne1 * HSV) / 4;
+        o_row_offset = (iq3 * p.ne2 * p.ne1 * HSV + head * HSV + token * p.ne1 * HSV) / 4;
     }
 #if defined(FA_FP8)
     oscale *= FA_FP8_P_RSCALE;
@@ -793,7 +820,7 @@ void main() {
         [[unroll]] for (uint32_t v = 0; v < FL_OCPL / 4; ++v) {
             const uint32_t d4 = t * 4 + olc * (FL_OCPL / 4) + v;
             const vec4 o = vec4(sshf[ss_base + olr * fl_sstride + olc * (FL_OCPL / 4) + v]) * oscale;
-            if (orow < N && d4 < HSV / 4) {
+            if (row_ok && d4 < HSV / 4) {
                 data_ov4[o_row_offset + d4] = D_TYPEV4(o);
             }
         }

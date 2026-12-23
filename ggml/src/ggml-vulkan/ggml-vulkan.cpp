@@ -11601,12 +11601,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return (KV % tp.block_cols) == 0 && (q_stride_eff & 7) == 0 &&
                (cm2_decode_k || (k_stride % k_stride_align) == 0) && (cm2_decode_v || (v_stride % v_stride_align) == 0);
     };
-    auto flip_ok = [&](const vk_fa_tuning_params & tp) {
+    auto flip_layout_ok = [&](const vk_fa_tuning_params & tp) {
         // flipped coopmat1 path reads K/V rows with 16-byte loads
         const bool kv_16b = use_dequant_kv ||
             (((uintptr_t)k->data | (uintptr_t)v->data | nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff) % 16) == 0;
         const bool flip_strides_aligned = q_stride_eff % 8 == 0 && k_stride % k_stride_align == 0 && v_stride % v_stride_align == 0 && (nbq2 | nbq3) % 16 == 0;
-        return flip_strides_aligned && !use_sparse && !(use_kv_rows && tp.flip_direct) && gqa_ratio == 1 && kv_16b;
+        return flip_strides_aligned && !use_sparse && !(use_kv_rows && tp.flip_direct) && kv_16b;
+    };
+    auto flip_ok = [&](const vk_fa_tuning_params & tp) {
+        return flip_layout_ok(tp) && gqa_ratio == 1;
     };
     uint32_t alignment = tuning_params.block_cols;
     bool aligned = fa_aligned(tuning_params);
@@ -11646,6 +11649,23 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 break;
             }
             tuning_params = split_params;
+        }
+    }
+
+    // Long overlapping K/V row lists with GQA: a flipped tile with all tokens of a list reads each K/V block once.
+    // Only measured on AMD UMA.
+    if (!disable_qtok_fold && use_kv_rows && gqa_ratio > 1 && tuning_params.path == FA_COOPMAT1 &&
+        ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->uma) {
+        const vk_fa_tuning_params flip_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_ratio * neq1, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+        // the block has to hold every token, the mask opt bits are read for row block 0
+        if (flip_params.flip && flip_layout_ok(flip_params) && nbq1 % 16 == 0 &&
+            flip_params.block_rows % gqa_ratio == 0 && flip_params.block_rows >= neq1 * gqa_ratio) {
+            tuning_params = flip_params;
+            gqa_tok = tuning_params.block_rows / gqa_ratio;
+            N = gqa_tok * gqa_ratio;
+            workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
+            alignment = tuning_params.block_cols;
+            aligned = fa_aligned(tuning_params);
         }
     }
 
