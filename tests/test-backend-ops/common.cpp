@@ -330,13 +330,23 @@ std::vector<float> tensor_to_float(const ggml_tensor * t) {
     return tv;
 }
 
+static bool isinf_or_max(float f) {
+    return std::isinf(f) || f == FLT_MAX || f == -FLT_MAX;
+}
+
 double nmse(const float * a, const float * b, size_t n) {
     double mse_a_b = 0.0;
     double mse_a_0 = 0.0;
 
     for (size_t i = 0; i < n; i++) {
-        float a_i = a[i];
-        float b_i = b[i];
+        // matching infinities are correct, and inf - inf = NaN would pass the whole tensor
+        if (isinf_or_max(a[i]) && isinf_or_max(b[i]) && std::signbit(a[i]) == std::signbit(b[i])) {
+            continue;
+        }
+
+        // double: float squares of large garbage values are inf, and inf/inf = NaN passes
+        const double a_i = a[i];
+        const double b_i = b[i];
 
         mse_a_b += (a_i - b_i) * (a_i - b_i);
         mse_a_0 += a_i * a_i;
@@ -454,10 +464,6 @@ std::string var_to_str(const std::array<int32_t, GGML_MAX_OP_PARAMS / sizeof(int
     }
     oss << "]";
     return oss.str();
-}
-
-static bool isinf_or_max(float f) {
-    return std::isinf(f) || f == FLT_MAX || f == -FLT_MAX;
 }
 
 bool ggml_is_view_op(enum ggml_op op) {

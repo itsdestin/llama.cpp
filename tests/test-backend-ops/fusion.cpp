@@ -3264,9 +3264,14 @@ struct test_moe_down_sum : public test_case {
     const int64_t n;    // tokens
     const int scale;    // weight scales, see moe_mul_mat
     const int w_layout; // the routing weights: 0 is [1, n_used, n], 1 is [2, n_used/2, n] (broadcast), 2 is a view at byte offset 4
+    const ggml_type type_dst; // type of the projection and of the sum
 
     std::string vars() override {
-        return VARS_TO_STR9(type, n_mats, n_used, m, k, bias, n, scale, w_layout);
+        std::string s = VARS_TO_STR9(type, n_mats, n_used, m, k, bias, n, scale, w_layout);
+        if (type_dst != GGML_TYPE_F32) {
+            s += "," + VAR_TO_STR(type_dst);
+        }
+        return s;
     }
 
     std::string op_desc(ggml_tensor * t) override {
@@ -3281,8 +3286,9 @@ struct test_moe_down_sum : public test_case {
     }
 
     test_moe_down_sum(ggml_type type = GGML_TYPE_Q4_K, int n_mats = 32, int n_used = 8, int64_t m = 256, int64_t k = 512,
-                      int bias = 0, int64_t n = 1, int scale = 0, int w_layout = 0)
-        : type(type), n_mats(n_mats), n_used(n_used), m(m), k(k), bias(bias), n(n), scale(scale), w_layout(w_layout) {}
+                      int bias = 0, int64_t n = 1, int scale = 0, int w_layout = 0, ggml_type type_dst = GGML_TYPE_F32)
+        : type(type), n_mats(n_mats), n_used(n_used), m(m), k(k), bias(bias), n(n), scale(scale), w_layout(w_layout),
+          type_dst(type_dst) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a   = ggml_new_tensor_3d(ctx, type, k, m, n_mats);
@@ -3301,7 +3307,9 @@ struct test_moe_down_sum : public test_case {
         } else {
             w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
         }
+        ggml_set_compute_type(ctx, type_dst);
         ggml_tensor * mm = moe_mul_mat(ctx, a, act, ids, scale);
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
         if (bias) {
             GGML_ASSERT(bias == 1 || (n_used == n_mats && n == 1));
             mm = ggml_add_id(ctx, mm, bias == 2 ? mm : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats), ids);
@@ -5113,6 +5121,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 0, 1, 0, 1));
     test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 4, 64, 512, 0, 1, 0, 2));
     test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_F32, 4, 4, 64, 512, 2));
+    // a fused kernel that only writes f32 must not take a BF16 chain
+    test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_K, 16, 8, 64, 512, 0, 1, 0, 0, GGML_TYPE_BF16));
     for (ggml_type type : all_types) {
         // Three K-quant blocks exercise the odd block tail in both the routed and dense kernels.
         test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU,     1, 64, 768, {16, 4}));
