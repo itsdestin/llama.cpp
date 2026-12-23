@@ -706,7 +706,19 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
-    cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+
+    // without outputs only the cache writes (K, V, indexer keys) are needed
+    // an eval callback (e.g. imatrix) still observes the whole block
+    const bool cache_only = n_outputs == 0 && crop_before_nextn(inp_out_ids) && !cparams.cb_eval;
+
+    cur = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il, cache_only);
+
+    if (cache_only) {
+        // set_input() needs this input allocated
+        ggml_build_forward_expand(gf, inp_out_ids);
+        return;
+    }
+
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
@@ -1245,7 +1257,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             sel_rows,
         int64_t                   n_sel,
         float                     kq_scale,
-        int                       il) {
+        int                       il,
+        bool                      store_only) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
     if (inp->self_k_rot[il]) {
@@ -1260,12 +1273,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // these nodes are added to the graph together so that they are not reordered
     // by doing so, the number of splits in the graph is reduced
     // expand k later to enable rope fusion which directly writes into k-v cache
-    ggml_build_forward_expand(gf, q_cur);
+    if (!store_only) {
+        ggml_build_forward_expand(gf, q_cur);
+    }
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
     // finish the selection on the device before cpy_k/cpy_v so store + host gather stay in one CPU split
-    if (sel_rows) {
+    if (sel_rows && !store_only) {
         ggml_build_forward_expand(gf, sel_rows);
         ggml_build_forward_expand(gf, sel);
     }
@@ -1279,6 +1294,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
         ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+    }
+
+    if (store_only) {
+        return nullptr;
     }
 
     ggml_tensor * q = q_cur;
@@ -1327,7 +1346,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_kpool *   inp_kpool,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
-        int                       il) {
+        int                       il,
+        bool                      store_only) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -1388,7 +1408,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
     } else if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il, store_only);
+        if (store_only) {
+            return nullptr;
+        }
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,
