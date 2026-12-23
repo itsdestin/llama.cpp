@@ -1,0 +1,47 @@
+#version 450
+
+// MoE expert sum: dst = ((x[0]*w[0] + x[1]*w[1]) + x[2]*w[2]) + ...
+// MUL by the expert weights and the sum of the experts, without writing the product.
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_embd;
+    uint n_tokens;
+    uint n_expert;
+
+    uint nbx0; uint nbx1; uint nbx2;
+    uint nbw1; uint nbw2;
+    uint nbd0; uint nbd1;
+
+    uint x_offset;
+    uint w_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly buffer X { float data_x[]; };
+layout(binding = 1, std430) readonly buffer W { float data_w[]; };
+layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+
+void main() {
+    const uint i0 = gl_WorkGroupID.x * BLOCK_SIZE + gl_LocalInvocationID.x;
+    const uint it = gl_WorkGroupID.y;
+    if (i0 >= n_embd) {
+        return;
+    }
+
+    const uint xb = x_offset + i0 * nbx0 + it * nbx2;
+    const uint wb = w_offset + it * nbw2;
+
+    // precise: no fma contraction, as in the separate ops
+    precise float acc = data_x[xb] * data_w[wb];
+    for (uint ie = 1; ie < n_expert; ++ie) {
+        precise float p = data_x[xb + ie * nbx1] * data_w[wb + ie * nbw1];
+        acc += p;
+    }
+
+    data_d[d_offset + i0 * nbd0 + it * nbd1] = acc;
+}

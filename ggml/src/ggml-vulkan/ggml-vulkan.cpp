@@ -4902,6 +4902,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_moe_sum_f32,      "moe_sum_f32",      moe_sum_f32_len, moe_sum_f32_data, "main", 3, sizeof(vk_op_moe_sum_push_constants), {256, 1, 1}, { 256 }, 1);
 
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
@@ -9571,6 +9572,34 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
 }
 
+// MUL(x, w) and the sum of its expert rows in one pass
+static void ggml_vk_moe_sum(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * mul, ggml_tensor * dst) {
+    VK_LOG_DEBUG("ggml_vk_moe_sum(" << mul << ", " << dst << ")");
+
+    const ggml_tensor * x = mul->src[0];
+    const ggml_tensor * w = mul->src[1];
+
+    vk_pipeline pipeline = ctx->device->pipeline_moe_sum_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,   true);
+    const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w,   true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+
+    vk_op_moe_sum_push_constants pc = {
+        (uint32_t)x->ne[0], (uint32_t)x->ne[2], (uint32_t)x->ne[1],
+        ggml_vk_nb_elem(x, 0), ggml_vk_nb_elem(x, 1), ggml_vk_nb_elem(x, 2),
+        ggml_vk_nb_elem(w, 1), ggml_vk_nb_elem(w, 2),
+        ggml_vk_nb_elem(dst, 0), ggml_vk_nb_elem(dst, 1),
+        0, 0, 0,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, x, w, nullptr, nullptr, dst);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, w_buf, d_buf }, pc, { (uint32_t)x->ne[0], (uint32_t)x->ne[2], 1 });
+}
+
 void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * x, const ggml_tensor * residual, const ggml_tensor * post, const ggml_tensor * comb, ggml_tensor * dst, const ggml_tensor * gate_scale_in) {
     VK_LOG_DEBUG("ggml_vk_dsv4_hc_post(" << x << ", " << residual << ", " << post << ", " << comb << ", " << dst << ")");
 
@@ -10447,6 +10476,50 @@ struct vk_moe_down_sum {
     int n = 0;                          // the number of nodes after node_idx
 };
 
+// The expert sum at the end of a MoE FFN: a VIEW of mul per expert slot, then the ADDs that sum the views in order. Starts
+// at node k, appends their ops and returns the number of views, 0 if there is no such sum.
+static int ggml_vk_moe_view_sum_nodes(const ggml_cgraph * cgraph, int k, const ggml_tensor * mul, ggml_op * ops, int & n_ops) {
+    const auto node = [&](int i) { return i < cgraph->n_nodes ? cgraph->nodes[i] : nullptr; };
+    const int first_view = k;
+    while (node(k) && node(k)->op == GGML_OP_VIEW && node(k)->src[0] == mul && n_ops < VK_MAX_FUSED_NODES) {
+        k++;
+        ops[n_ops++] = GGML_OP_VIEW;
+    }
+    const int n_used = k - first_view;
+    if (n_used < 2) {
+        return 0;
+    }
+    const ggml_tensor * last = cgraph->nodes[first_view];
+    for (int e = 1; e < n_used; ++e, ++k) {
+        const ggml_tensor * t = node(k);
+        const ggml_tensor * view = cgraph->nodes[first_view + e];
+        if (!t ||
+            n_ops == VK_MAX_FUSED_NODES ||
+            t->op != GGML_OP_ADD ||
+            !((t->src[0] == last && t->src[1] == view) || (t->src[1] == last && t->src[0] == view))) {
+            return 0;
+        }
+        last = t;
+        ops[n_ops++] = GGML_OP_ADD;
+    }
+    return n_used;
+}
+
+// Whether each view is one expert slot's [M, n_tok] matrix of mul, as llama builds it.
+static bool ggml_vk_moe_views_ok(const ggml_cgraph * cgraph, int first_view, int n_used, const ggml_tensor * mul, int64_t M, int64_t n_tok) {
+    for (int e = 0; e < n_used; ++e) {
+        const ggml_tensor * v = cgraph->nodes[first_view + e];
+        if (v->ne[0] != M ||
+            v->ne[1] != n_tok ||
+            !ggml_is_matrix(v) ||
+            v->nb[1] != mul->nb[2] ||
+            v->view_offs != e * mul->nb[1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Finds the MOE_DOWN_SUM chain at node_idx from the ops and the edges alone.
 static bool ggml_vk_moe_down_sum_nodes(const ggml_cgraph * cgraph, int node_idx, vk_moe_down_sum & ds) {
     ds = {};
@@ -10469,28 +10542,9 @@ static bool ggml_vk_moe_down_sum_nodes(const ggml_cgraph * cgraph, int node_idx,
         return false;
     }
     ops[n_ops++] = GGML_OP_MUL;
-    // A view per expert slot, then the ADDs that sum them in order.
-    const int first_view = k;
-    while (node(k) && node(k)->op == GGML_OP_VIEW && node(k)->src[0] == ds.mul && n_ops < VK_MAX_FUSED_NODES) {
-        k++;
-        ops[n_ops++] = GGML_OP_VIEW;
-    }
-    ds.n_used = k - first_view;
-    if (ds.n_used < 2) {
+    ds.n_used = ggml_vk_moe_view_sum_nodes(cgraph, k, ds.mul, ops, n_ops);
+    if (ds.n_used == 0) {
         return false;
-    }
-    const ggml_tensor * last = cgraph->nodes[first_view];
-    for (int e = 1; e < ds.n_used; ++e, ++k) {
-        const ggml_tensor * t = node(k);
-        const ggml_tensor * view = cgraph->nodes[first_view + e];
-        if (!t ||
-            n_ops == VK_MAX_FUSED_NODES ||
-            t->op != GGML_OP_ADD ||
-            !((t->src[0] == last && t->src[1] == view) || (t->src[1] == last && t->src[0] == view))) {
-            return false;
-        }
-        last = t;
-        ops[n_ops++] = GGML_OP_ADD;
     }
     // The edges of the chain: the inputs of the ADD_ID and the MUL, one per view and two per ADD.
     const int n_edges = (ds.add_id ? 1 : 0) + 1 + ds.n_used + 2 * (ds.n_used - 1);
@@ -10614,17 +10668,9 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
         get_misalign_bytes(ctx, w) != 0) {
         return false;
     }
-    // Each view is one expert slot's [M, n_tok] matrix, as llama builds it.
     const int first_view = node_idx + (ds.add_id ? 3 : 2);
-    for (int e = 0; e < ds.n_used; ++e) {
-        const ggml_tensor * v = cgraph->nodes[first_view + e];
-        if (v->ne[0] != M ||
-            v->ne[1] != n_tok ||
-            !ggml_is_matrix(v) ||
-            v->nb[1] != ds.mul->nb[2] ||
-            v->view_offs != e * ds.mul->nb[1]) {
-            return false;
-        }
+    if (!ggml_vk_moe_views_ok(cgraph, first_view, ds.n_used, ds.mul, M, n_tok)) {
+        return false;
     }
     return n_tok <= VK_MOE_SUM_MAX_TOKENS;
 }
@@ -16569,7 +16615,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_MUL:
-        if (ctx->num_additional_fused_ops && !ctx->epilogue) {
+        if (ctx->fused_moe_sum) {
+            ggml_vk_moe_sum(ctx, compute_ctx, node, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+        } else if (ctx->num_additional_fused_ops && !ctx->epilogue) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
             ggml_vk_mul(ctx, compute_ctx, src0, src1, node);
@@ -17851,6 +17899,53 @@ bool ggml_vk_can_fuse_hc_post_sigmoid_gate(const struct ggml_cgraph * cgraph, in
            ggml_are_same_shape(sigmoid->src[0], scale_out);
 }
 
+// MoE expert sum, as built by llm_graph_context::build_moe_ffn:
+//   w = MUL(x [n_embd, k, n_tokens], weights [1, k, n_tokens]), a VIEW of w per expert, ADDs of the views
+// Returns the number of nodes in the pattern at node_idx, or 0. With a mat-vec MUL_MAT_ID the MUL is left to it.
+int ggml_vk_can_fuse_moe_sum(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ctx->device->disable_fusion) {
+        return 0;
+    }
+    const ggml_tensor * mul = cgraph->nodes[node_idx];
+    if (mul->op != GGML_OP_MUL) {
+        return 0;
+    }
+    const ggml_tensor * x = mul->src[0];
+    const ggml_tensor * w = mul->src[1];
+    const int64_t n_embd = mul->ne[0], k = mul->ne[1], n_tokens = mul->ne[2];
+    if (mul->ne[3] != 1 || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(x, mul) || x->nb[0] != sizeof(float) ||
+        w->ne[0] != 1 || w->ne[1] != k || w->ne[2] != n_tokens || w->ne[3] != 1) {
+        return 0;
+    }
+    // there may be an ADD_ID with the experts' biases in between
+    const ggml_tensor * mm = x->op == GGML_OP_ADD_ID ? x->src[0] : x;
+    if (mm->op == GGML_OP_MUL_MAT_ID && ggml_vk_use_mul_mat_vec_id(ctx->device, mm)) {
+        return 0;
+    }
+    // n_tokens is the y size of the dispatch
+    if (n_tokens > ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
+        return 0;
+    }
+
+    ggml_op ops[VK_MAX_FUSED_NODES];
+    int n_ops = 0;
+    ops[n_ops++] = GGML_OP_MUL;
+    if (ggml_vk_moe_view_sum_nodes(cgraph, node_idx + 1, mul, ops, n_ops) != k) {
+        return 0;
+    }
+    const int last_idx = node_idx + n_ops - 1;
+    const int n_edges = k + 2 * (k - 1); // one per view and two per ADD
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, n_ops, ops, &last_idx, 1) ||
+        ggml_vk_moe_inner_edges(cgraph, node_idx, n_ops - 1) != n_edges ||
+        !ggml_vk_moe_views_ok(cgraph, node_idx + 1, k, mul, n_embd, n_tokens) ||
+        std::any_of(cgraph->nodes + node_idx, cgraph->nodes + node_idx + n_ops,
+                    [](const ggml_tensor * node) { return node->type != GGML_TYPE_F32; })) {
+        return 0;
+    }
+    return n_ops;
+}
+
 bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, std::initializer_list<enum ggml_op> ops) {
     if (ops.size() == 2 && ops.begin()[0] == GGML_OP_UNARY && ops.begin()[1] == GGML_OP_MUL) {
         return ggml_vk_can_fuse_unary_mul_pair(cgraph, node_idx);
@@ -18996,6 +19091,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_moe_sum = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         ctx->fused_moe = VK_MOE_NONE;
         const char *fusion_string {};
@@ -19005,11 +19101,23 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             vk_moe_down_sum moe_ds;
             const int moe_n = ggml_vk_moe_pattern(cgraph, i, moe, moe_ds);
             const bool moe_ok = moe_n > 0 && ggml_vk_moe_tensors_ok(ctx, cgraph, i, moe_n, moe, moe_ds);
+            // before the epilogue, which would take the MUL alone
+            int moe_sum_len = moe_ok ? 0 : ggml_vk_can_fuse_moe_sum(ctx, cgraph, i);
+            // the bindings need allocated tensors, so this is not part of the pattern
+            if (moe_sum_len && (!ggml_is_contiguous(cgraph->nodes[i + moe_sum_len - 1]) ||
+                                !ggml_vk_moe_bindings_fit(ctx, cgraph, i, moe_sum_len - 1))) {
+                moe_sum_len = 0;
+            }
             // Generated epilogues take precedence over the hand-written fusions they overlap with, except the MoE kernels.
             // An epilogue on the first expert mat-vec would take the chain that the MoE kernel fuses as a whole.
-            const bool fused_epilogue = !moe_ok && ggml_vk_fuse_epilogue(ctx, cgraph, i);
-            uint32_t num_adds = fused_epilogue ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
-            if (fused_epilogue) {
+            const bool fused_epilogue = !moe_ok && !moe_sum_len && ggml_vk_fuse_epilogue(ctx, cgraph, i);
+            uint32_t num_adds = (fused_epilogue || moe_sum_len) ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
+            if (moe_sum_len) {
+                ctx->num_additional_fused_ops = moe_sum_len - 1;
+                ctx->fused_moe_sum = true;
+                fusion_string = "MOE_SUM";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (fused_epilogue) {
                 const vk_epilogue & epilogue = *ctx->epilogue;
                 fusion_string = (vk_perf_logger_enabled || ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) ?
                                 ggml_vk_codegen_name(cgraph->nodes[i], epilogue) : "EPILOGUE";
@@ -19268,6 +19376,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+                ctx->fused_moe_sum = false;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 ctx->fused_moe = VK_MOE_NONE;
                 fusion_string = nullptr;
@@ -19540,6 +19649,19 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             return keep_pattern(pattern);
         };
 
+        // the fused MoE expert sum
+        if (const int moe_sum_len = ggml_vk_can_fuse_moe_sum(ctx, graph, first_unused)) {
+            bool free_nodes = true;
+            for (int k = 0; k < moe_sum_len; ++k) {
+                free_nodes = free_nodes && !used[first_unused + k];
+            }
+            if (free_nodes) {
+                add_pattern_alloc_deps(moe_sum_len, first_unused + moe_sum_len - 1);
+                keep_nodes(moe_sum_len);
+                continue;
+            }
+        }
+
         if (keep_topk_moe_pattern(ggml_vk_topk_moe_norm_pattern(graph, first_unused, TOPK_MOE_EARLY_SOFTMAX_NORM, true))) {
             continue;
         }
@@ -19654,7 +19776,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
                 match_pattern(hc_post_gate_pattern, j) ||
-                match_pattern(hc_post_sigmoid_gate_pattern, j)) {
+                match_pattern(hc_post_sigmoid_gate_pattern, j) ||
+                ggml_vk_can_fuse_moe_sum(ctx, graph, j)) {
                 continue;
             }
             bool ok = true;

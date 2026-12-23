@@ -465,6 +465,48 @@ struct test_norm_scale : public test_case {
     }
 };
 
+// GGML_OP_MUL + GGML_OP_ADD over the expert views, the MoE expert sum in the node order of build_moe_ffn
+struct test_moe_sum_fusion : public test_case {
+    const int64_t n_embd;
+    const int64_t n_expert;
+    const int64_t n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR3(n_embd, n_expert, n_tokens);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MOE_SUM";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_moe_sum_fusion(int64_t n_embd, int64_t n_expert, int64_t n_tokens)
+        : n_embd(n_embd), n_expert(n_expert), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_expert, n_tokens);
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_expert, n_tokens);
+        ggml_tensor * experts = ggml_mul(ctx, x, w);
+        std::vector<ggml_tensor *> views(n_expert);
+        for (int e = 0; e < n_expert; ++e) {
+            views[e] = ggml_view_2d(ctx, experts, n_embd, n_tokens, experts->nb[2], e * experts->nb[1]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, views[e]);
+            }
+        }
+        ggml_tensor * out = views[0];
+        for (int e = 1; e < n_expert; ++e) {
+            out = ggml_add(ctx, out, views[e]);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, out);
+            }
+        }
+        return out;
+    }
+};
+
 // GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_ADD (+ GGML_OP_MUL)
 struct test_rms_norm_mul_add : public test_case {
     const ggml_type type;
@@ -4468,6 +4510,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     } // view test
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
+
+    for (int64_t n_tokens : { 1, 5, 37, 512 }) {
+        for (int64_t n_expert : { 2, 3, 8, 15, 16 }) {
+            test_cases.emplace_back(new test_moe_sum_fusion(2048, n_expert, n_tokens));
+        }
+        test_cases.emplace_back(new test_moe_sum_fusion(100, 8, n_tokens));
+        test_cases.emplace_back(new test_moe_sum_fusion(257, 8, n_tokens));
+    }
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
