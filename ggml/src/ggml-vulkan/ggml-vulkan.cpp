@@ -11435,27 +11435,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    // K/V row lists with GQA on coopmat1: fold all query tokens of a list into one flipped tile, so each K/V block
-    // of the list is read once instead of once per few tokens. The lists are long and overlap heavily, so these
-    // reads dominate. AMD UMA only, like the taller non-flipped tile (not measured on other or discrete GPUs).
-    if (!disable_qtok_fold && use_kv_rows && gqa_ratio > 1 && tuning_params.path == FA_COOPMAT1 &&
-        ctx->device->vendor_id == VK_VENDOR_ID_AMD && ctx->device->uma) {
-        const vk_fa_tuning_params flip_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_ratio * neq1, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
-        // the same 16-byte load requirements as the unfolded flip path above, plus the token stride of Q
-        const bool flip_aligned = (q_stride_eff | k_stride | v_stride) % 8 == 0 && (nbq1 | nbq2 | nbq3) % 16 == 0 &&
-                                  (use_dequant_kv || (((uintptr_t)k->data | (uintptr_t)v->data | nbk2_eff | nbk3_eff | nbv2_eff | nbv3_eff) % 16) == 0);
-        // the mask opt bits are read for row block 0, so the tile has to hold every token
-        if (flip_params.flip && !flip_params.flip_direct && flip_aligned &&
-            flip_params.block_rows % gqa_ratio == 0 && flip_params.block_rows >= neq1 * gqa_ratio) {
-            tuning_params = flip_params;
-            gqa_tok = tuning_params.block_rows / gqa_ratio;
-            N = gqa_tok * gqa_ratio;
-            workgroups_x = (uint32_t)CEIL_DIV(neq1, gqa_tok);
-            alignment = tuning_params.block_cols;
-            aligned = fa_aligned(tuning_params);
-        }
-    }
-
     // Need to use the coopmat2 variant that clamps loads when HSK/HSV aren't sufficiently aligned.
     if (((HSK | HSV) % 16) != 0 && tuning_params.path == FA_COOPMAT2) {
         aligned = false;
