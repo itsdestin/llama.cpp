@@ -1,3 +1,61 @@
+# llama.cpp, faster on AMD Strix Halo (Vulkan)
+
+This is a fork branch of [llama.cpp](https://github.com/ggml-org/llama.cpp) with a set of Vulkan changes that are not upstream yet. The upstream README follows below. This is not an official llama.cpp release.
+
+## Results
+
+Radeon 8060S (Ryzen AI Max, "Strix Halo"), Linux, Mesa 26.3.2 (RADV), against llama.cpp `7eac9b583` (2026-12-21). Core clock locked at 1600 MHz so that runs are comparable, so absolute speeds are lower than you will normally see. Reading = `llama-bench -fa 1 -ngl 99 -ub 512 -p 2048`.
+
+| Model | Reading, empty context | Reading, 16k in context | Replies |
+|---|---:|---:|---:|
+| Qwen4-35B-A3B Q4_K_XL | **1016 -> 1387 t/s (+37%)** | **818 -> 1127 t/s (+38%)** | 0 to +1% |
+| gemma-4-E4B Q8_0 | +7% | +5% | 0 to +2% |
+| Qwen3.5-9B Q8_0 | +5% | +3% | +1% |
+| Inkling-2-Mini Q4_K_XL | +4% | +4% | -1 to 0% |
+| granite-4.1-8b Q8_0 | +4% | +2% | -1% |
+| Qwen3.8-27B Q4_K_XL | +3% | +4% | +2 to +6% |
+
+Qwen4 on real text through `llama-server`: +42% to +48% reading.
+
+These runs are from the build just before the last change (`46a8b6f29`, two tokens per row list). For Qwen4 that change measured -1% at an empty context, +1% at 8k and +5% at 32k on top. It does not touch the other models.
+
+Perplexity is unchanged within error on all six models, and the full Vulkan `test-backend-ops` suite passes.
+
+## Which hardware
+
+| Hardware | What to expect |
+|---|---|
+| Ryzen AI Max (Radeon 8050S / 8060S), Linux + RADV | The results above. Only the 8060S was measured. |
+| Other RDNA3 integrated graphics (Radeon 760M / 780M, 880M / 890M) | The same code paths should switch on. **Not tested.** |
+| Radeon RX 7000 cards | Some of the changes switch on. The largest one, for Qwen4, is off. **Not tested.** |
+| Radeon RX 9000 and RX 6000, Intel | Only the small general changes apply. **Not tested.** |
+| NVIDIA | No overall change on an RTX 4070 SUPER with Vulkan. Use CUDA. |
+| CPU, CUDA, ROCm, Metal | Nothing here is aimed at them. |
+
+Windows was not tested on any of these.
+
+The largest change is a MUL_MAT_ID kernel for models with many small experts (Qwen4 has 256). To try it on hardware where it is off by default, set `GGML_VK_FORCE_MMID_ROWS=1`. To turn it off, set `GGML_VK_DISABLE_MMID_ROWS=1`.
+
+## Try it
+
+You need the usual [Vulkan build dependencies](docs/build.md#vulkan).
+
+```sh
+git clone --single-branch -b strix-halo-vulkan https://github.com/itsdestin/llama.cpp llama-strix
+cd llama-strix
+cmake -B build -DGGML_VULKAN=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release -j
+build/bin/llama-bench -m your-model.gguf -fa 1 -ngl 99 -ub 512 -p 2048 -n 128 -d 0,16384
+```
+
+Run the same `llama-bench` line with a normal llama.cpp Vulkan build to compare. If you share results, please include the GPU, driver version, model and quant, and both tables.
+
+## Credits
+
+Built on llama.cpp by ggml-org and its contributors. The two-tokens-per-list change is f0ld's, from [#34959](https://github.com/ggml-org/llama.cpp/pull/34959), and the BF16 matmul fix is Jeff Bolz's ([#35244](https://github.com/ggml-org/llama.cpp/pull/35244)). The other changes were written and tested with Claude Code. MIT license, same as upstream.
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
