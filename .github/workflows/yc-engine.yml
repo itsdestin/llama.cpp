@@ -1,0 +1,72 @@
+# Builds llama-server for linux x64 + Vulkan the way upstream's release.yml `ubuntu-vulkan` x64 job does,
+# and publishes it as a prerelease. Keep the build and pack steps identical to that job.
+# The workflows that react to any push were removed on this branch so a yc- tag runs only this one.
+name: YC engine build
+
+on:
+  push:
+    tags:
+      - 'yc-strix-halo-*'
+
+permissions:
+  actions: write
+  contents: read
+
+env:
+  CMAKE_ARGS: "-DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON"
+
+jobs:
+  ui-build:
+    uses: ./.github/workflows/ui-build.yml
+
+  ubuntu-vulkan-x64:
+    needs: [ui-build]
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download UI build
+        uses: actions/download-artifact@v8
+        with:
+          name: llama-ui.zip
+          path: ui/apps/chat/dist
+
+      - name: Dependencies
+        run: |
+          wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo apt-key add -
+          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-jammy.list https://packages.lunarg.com/vulkan/lunarg-vulkan-jammy.list
+          sudo apt-get update -y
+          sudo apt-get install -y build-essential vulkan-headers libvulkan-dev libssl-dev
+
+      - name: Build
+        run: |
+          cmake -B build \
+            -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ALL_VARIANTS=ON \
+            -DGGML_VULKAN=ON \
+            ${{ env.CMAKE_ARGS }}
+          cmake --build build --config Release -j $(nproc)
+
+      - name: Pack
+        run: |
+          cp LICENSE ./build/bin/
+          tar -czvf llama-${GITHUB_REF_NAME}-bin-ubuntu-vulkan-x64.tar.gz --transform "s,^\.,llama-${GITHUB_REF_NAME}," -C ./build/bin .
+          sha256sum llama-${GITHUB_REF_NAME}-bin-ubuntu-vulkan-x64.tar.gz
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "llama-${GITHUB_REF_NAME}-bin-ubuntu-vulkan-x64.tar.gz" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
+            --title "$GITHUB_REF_NAME: llama-server for AMD Strix Halo (Linux x64, Vulkan)" \
+            --notes "llama-server for Linux x64 with Vulkan, built from the strix-halo-vulkan branch at commit b8d25ff50 on Ubuntu 22.04 with the build options of llama.cpp's ubuntu-vulkan-x64 release job. It is intended for AMD Strix Halo (gfx1151)."
