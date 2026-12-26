@@ -104,7 +104,9 @@ layout (constant_id = 12) const bool MMQ_N_FIRST = false;
 #include "mul_mmq_shmem_types.glsl"
 
 #ifdef MUL_MAT_ID
+#ifndef BK_STEP
 #define BK_STEP 1
+#endif
 #else
 #ifndef BK_STEP
 #define BK_STEP 4
@@ -112,8 +114,15 @@ layout (constant_id = 12) const bool MMQ_N_FIRST = false;
 #endif
 
 // Shared memory cache
+#ifdef MMQ_REG_A
+// EXPERIMENT: one weight row per invocation (WM == BM == BLOCK_SIZE, TM == WMITER == 1), BK_STEP blocks straight to registers
+block_a_cache buf_a[BK_STEP];
+#else
 shared block_a_cache buf_a[BM * BK_STEP];
+#endif
+#ifndef MMQ_REG_B
 shared block_b_cache buf_b[BN * BK_STEP];
+#endif
 // Register cache
 block_a_cache cache_a[WMITER * TM];
 block_b_cache cache_b;
@@ -133,6 +142,9 @@ int32_t cache_b_qsum[2];
 
 #include "mul_mm_id_funcs.glsl"
 #include "mul_mmq_funcs.glsl"
+#ifdef MMQ_WIDE_A
+#include "mmq_a_wide.glsl"
+#endif
 
 void main() {
 #ifdef MUL_MAT_ID
@@ -224,6 +236,13 @@ void main() {
     uint pos_b_ib = (batch_idx * p.batch_stride_b + ic * BN * p.stride_b + start_k) / BK;
 #endif
 
+#ifdef MMQ_REG_B
+    uint b_row_ib[BN];
+    [[unroll]] for (uint c = 0; c < BN; c++) {
+        b_row_ib[c] = c < _ne1 ? row_ids[c].y * p.batch_stride_b / BK + (row_ids[c].x % p.ne11) * p.stride_b / BK : 0;
+    }
+#endif
+
     ACC_TYPE sums[WMITER * TM * WNITER * TN];
 
     [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN; i++) {
@@ -231,6 +250,32 @@ void main() {
     }
 
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
+#ifdef MMQ_REG_A
+        const uint ib_reg = pos_a_ib + gl_LocalInvocationID.x * p.stride_a / BK;
+#ifdef MMQ_WIDE_A
+        a_wide_load(ib_reg / 8);
+        [[unroll]] for (uint b = 0; b < 8; b++) {
+#if defined(DATA_A_Q4_K)
+            [[unroll]] for (uint j = 0; j < 4; j++) { buf_a[b].qs[j] = a_wide_q(b, 2 * j) | (a_wide_q(b, 2 * j + 1) << 4); }
+            buf_a[b].dm = FLOAT_TYPEV2(a_wide_scale(b));
+#else
+            [[unroll]] for (uint j = 0; j < 8; j++) { buf_a[b].qs[j] = int32_t(a_wide_q(b, j)); }
+#if defined(DATA_A_Q6_K)
+            buf_a[b].d_scales = FLOAT_TYPEV2(a_wide_scale(b));
+#else
+            buf_a[b].dm = FLOAT_TYPEV2(a_wide_scale(b));
+#endif
+#endif
+        }
+#endif
+        [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
+#ifndef MMQ_WIDE_A
+            [[unroll]] for (uint iqs = 0; iqs < BK / LOAD_VEC_A; iqs++) {
+                block_a_to_shmem(k_step, ib_reg + k_step, iqs, true);
+            }
+#endif
+        }
+#else
         [[unroll]] for (uint l = 0; loadc_a + l < BM; l += loadstride_a) {
             const uint buf_ib = loadc_a + l;
             const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;
@@ -240,6 +285,8 @@ void main() {
                 block_a_to_shmem(k_step * BM + buf_ib, ib + k_step, iqs, block + k_step * BK < end_k);
             }
         }
+#endif
+#ifndef MMQ_REG_B
         [[unroll]] for (uint l = 0; loadc_b + l < BN; l += loadstride_b) {
             const uint buf_ib = loadc_b + l;
 
@@ -257,10 +304,16 @@ void main() {
         }
 
         barrier();
+#endif
 
         pos_a_ib += BK_STEP;
+#ifndef MMQ_REG_B
         pos_b_ib += BK_STEP;
+#endif
 
+#ifdef MMQ_REG_A
+        [[unroll]]
+#endif
         for (uint k_step = 0; k_step < BK_STEP; k_step++) {
             // Load from shared into cache
             [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
@@ -268,14 +321,31 @@ void main() {
                     const uint reg_ib = wsir * TM + cr;
                     const uint buf_ib = warp_r * WM + wsir * WSUBM + tiwr * TM + cr;
 
+#ifdef MMQ_REG_A
+                    block_a_to_registers(reg_ib, k_step);
+#else
                     block_a_to_registers(reg_ib, k_step * BM + buf_ib);
+#endif
                 }
             }
 
             [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+#ifdef MMQ_REG_A
+                if (wsic * TN < _ne1)
+#endif
                 [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+#ifdef MMQ_REG_B
+                    const uint col = wsic * TN + cc;
+                    const uint ibb = pos_b_ib + k_step + b_row_ib[col];
+                    [[unroll]] for (uint i = 0; i < 4; i++) {
+                        cache_b.qs[i]     = data_b[ibb / 4].qs[(ibb % 4) * 2][i];
+                        cache_b.qs[4 + i] = data_b[ibb / 4].qs[(ibb % 4) * 2 + 1][i];
+                    }
+                    cache_b.ds = FLOAT_TYPEV2(data_b[ibb / 4].ds[ibb % 4]);
+#else
                     const uint ib = k_step * BN + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
                     block_b_to_registers(ib);
+#endif
 
                     [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                         [[unroll]] for (uint cr = 0; cr < TM; cr++) {
@@ -289,7 +359,11 @@ void main() {
             }
         }
 
+#ifdef MMQ_REG_B
+        pos_b_ib += BK_STEP;
+#else
         barrier();
+#endif
     }
 
     const uint dr = ir * BM + warp_r * WM;

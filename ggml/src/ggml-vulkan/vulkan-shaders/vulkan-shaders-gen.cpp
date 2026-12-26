@@ -605,6 +605,19 @@ void process_shaders() {
         // MUL_MAT_ID with few rows per expert
         if (tname == "q4_k" || tname == "q5_k" || tname == "q6_k") {
             string_to_spv("mul_mat_id_rows_" + tname + "_q8_1", "mul_mat_id_rows.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
+            for (const std::string bk : {"2", "4"}) {
+            string_to_spv("mmqid_cm1w" + bk + "_" + tname, "mul_mmq_cm1.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"MUL_MAT_ID", "1"}, {"MUL_MAT_ID_USE_SUBGROUPS", "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"},
+                {"ACC_TYPE", "float"}, {"FLOAT16", "1"}, {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV2", "f16vec2"}, {"CM1_WIDE_A", "1"}, {"CM1_BK_STEP", bk}}), true, true);
+            }
+            string_to_spv("mul_mat_id_split_" + tname + "_q8_1", "mul_mat_id_rows.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"ROWS_SPLIT", "1"}}));
+            for (const std::string v : {"k2", "k4", "k8", "a", "ab", "aw", "abw"}) {
+                std::map<std::string, std::string> d = {{data_a_key, "1"}, {"MUL_MAT_ID", "1"}, {"D_TYPE", "float"}, {"ACC_TYPE", "float"}, {"FLOAT16", "1"},
+                                                        {"FLOAT_TYPE", "float16_t"}, {"FLOAT_TYPEV2", "f16vec2"}, {"BK_STEP", v[0] == 'k' ? v.substr(1) : "8"}};
+                if (v[0] == 'a') { d["MMQ_REG_A"] = "1"; }
+                if (v[0] == 'a' && v[1] == 'b') { d["MMQ_REG_B"] = "1"; }
+                if (v[0] == 'a' && v.back() == 'w') { d["MMQ_WIDE_A"] = "1"; }
+                string_to_spv("mmqid_" + v + "_" + tname, "mul_mmq.comp", merge_maps(base_dict, d));
+            }
             string_to_spv("mul_mat_id_vecrows_" + tname + "_q8_1", "mul_mat_id_vecrows.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
 

@@ -659,8 +659,44 @@ const bool A_PAIR = false;
 #define CLEAR_B_MIN
 #endif
 
+#ifdef CM1_WIDE_A
+// EXPERIMENT: each of the first BM invocations holds a superblock of its weight row in registers (BLOCK_SIZE >= BM)
+#include "mmq_a_wide.glsl"
+const bool A_WIDE = true;
+void a_wide_prefetch(uint blk, uint pos) {
+    if ((blk / BK) % 8 == 0 && gl_LocalInvocationID.x < BM) {
+        a_wide_load((pos + gl_LocalInvocationID.x * p.stride_a / BK) / 8);
+    }
+}
+void a_wide_store(uint blk) {
+    const uint row = gl_LocalInvocationID.x;
+    const uint b0 = (blk / BK) % 8;
+    if (row < BM) {
+        [[unroll]] for (uint c = 0; c < 8; c += BK_STEP) {
+            if (c == b0) {
+                [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {
+                    [[unroll]] for (uint j = 0; j < 8; j++) { buf_a_qs[a_shmem_idx(row, ks, j)] = a_wide_q(c + ks, j); }
+                    const vec2 s = a_wide_scale(c + ks);
+#ifdef HAS_MIN
+                    buf_a_dm[ks * BM + row] = vec2(s.x, -s.y);
+#else
+                    buf_a_d[(ks * KSCALES    ) * BM + row] = s.x;
+                    buf_a_d[(ks * KSCALES + 1) * BM + row] = s.y;
+#endif
+                }
+            }
+        }
+    }
+}
+#else
+const bool A_WIDE = false;
+#define a_wide_prefetch(blk, pos)
+#define a_wide_store(blk)
+#endif
+
 #define PREFETCH_BLOCK(blk)                                                                     \
-    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+    a_wide_prefetch(blk, pos_a_ib);                                                             \
+    [[unroll]] for (uint li = 0; li < A_LOADS && !A_WIDE; li++) {                               \
         const uint buf_ib = loadc_a + li * loadstride_a;                                        \
         if (buf_ib < BM) {                                                                      \
             const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;                                \
@@ -691,7 +727,8 @@ const bool A_PAIR = false;
     }
 
 #define STORE_BLOCK_TO_LDS(blk)                                                                 \
-    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                          \
+    a_wide_store(blk);                                                                          \
+    [[unroll]] for (uint li = 0; li < A_LOADS && !A_WIDE; li++) {                               \
         const uint buf_ib = loadc_a + li * loadstride_a;                                        \
         if (buf_ib < BM) {                                                                      \
             STORE_A_PAIR(blk)                                                                   \

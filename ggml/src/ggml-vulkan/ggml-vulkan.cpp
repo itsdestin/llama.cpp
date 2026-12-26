@@ -5004,6 +5004,41 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         VR(Q4_K, q4_k) VR(Q5_K, q5_k) VR(Q6_K, q6_k)
 #undef VR
     }
+    // experiment: "<lanes per row>"
+    if (const char * sp = getenv("GGML_VK_HACK_SPLIT")) {
+        const uint32_t s = atoi(sp);
+        GGML_ASSERT(s == 2 || s == 4 || s == 8);
+        fprintf(stderr, "HACK_SPLIT %u\n", s);
+#define VR(T, t) ggml_vk_create_pipeline(device, device->pipeline_mmid_vecrows[GGML_TYPE_ ## T], "mmid_split_" #t, mul_mat_id_split_ ## t ## _q8_1_len, mul_mat_id_split_ ## t ## _q8_1_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), { mmid_rows_wg / s, mmid_rows_tile, 1 }, { mmid_rows_wg, mmid_rows_tile, s }, 1, true, true, device->subgroup_size);
+        VR(Q4_K, q4_k) VR(Q5_K, q5_k) VR(Q6_K, q6_k)
+#undef VR
+    }
+    // experiment, tile of the coopmat kernel: "BM,BN,WM,WN"
+    if (const char * ct = getenv("GGML_VK_HACK_CM1TILE")) {
+        uint32_t bm, bn, wm, wn;
+        GGML_ASSERT(sscanf(ct, "%u,%u,%u,%u", &bm, &bn, &wm, &wn) == 4);
+        const std::vector<uint32_t> spec = { cm1_sg * (bm / wm) * (bn / wn), bm, bn, 32, wm, wn, 2, device->coopmat_int_m, device->coopmat_int_n, device->coopmat_int_k, cm1_sg, (uint32_t) device->architecture, cm1_magic_bias };
+        const int wide = getenv("GGML_VK_HACK_CM1WIDE") ? atoi(getenv("GGML_VK_HACK_CM1WIDE")) : 0; // k-steps per stage
+        GGML_ASSERT(!wide || spec[0] >= bm);
+        fprintf(stderr, "HACK_CM1TILE wide=%d wg=%u %ux%u warp %ux%u coopmat %ux%ux%u sg=%u\n", wide, spec[0], bm, bn, wm, wn, spec[7], spec[8], spec[9], cm1_sg);
+#define VR(T, t) ggml_vk_create_pipeline(device, device->pipeline_mmid_vecrows[GGML_TYPE_ ## T], "mmid_cm1tile_" #t, wide == 4 ? mmqid_cm1w4_ ## t ## _cm1_len : wide ? mmqid_cm1w2_ ## t ## _cm1_len : matmul_id_subgroup_ ## t ## _q8_1_cm1_len, wide == 4 ? (const char *) mmqid_cm1w4_ ## t ## _cm1_data : wide ? (const char *) mmqid_cm1w2_ ## t ## _cm1_data : (const char *) matmul_id_subgroup_ ## t ## _q8_1_cm1_data, "main", mul_mat_id_param_count, sizeof(vk_mat_mat_id_push_constants), { bm, bn, 1 }, spec, 1, true, true, cm1_sg);
+        VR(Q4_K, q4_k) VR(Q5_K, q5_k) VR(Q6_K, q6_k)
+#undef VR
+    }
+    // experiment, integer dot tiled kernel: "<k2|k4|k8|a|ab>,BLOCK,BM,BN,WM,WN,WMITER,TM,TN,WARP"
+    if (const char * mq = getenv("GGML_VK_HACK_MMQ")) {
+        char v[8]; uint32_t w[9];
+        GGML_ASSERT(sscanf(mq, "%7[^,],%u,%u,%u,%u,%u,%u,%u,%u,%u", v, w, w+1, w+2, w+3, w+4, w+5, w+6, w+7, w+8) == 10);
+        const std::vector<uint32_t> spec = { w[0], w[1], w[2], 32, w[3], w[4], w[5], w[6], w[7], 1, w[8], ggml_vk_mmq_use_sudot(device) ? 1u : 0u };
+        fprintf(stderr, "HACK_MMQ %s\n", mq);
+        bool ok = false;
+#define VR(V, T, t) if (!strcmp(v, #V)) { ok = true; ggml_vk_create_pipeline(device, device->pipeline_mmid_vecrows[GGML_TYPE_ ## T], "mmid_mmq_" #V "_" #t, mmqid_ ## V ## _ ## t ## _len, mmqid_ ## V ## _ ## t ## _data, "main", 5, sizeof(vk_mat_mat_id_push_constants), { w[1], w[2], 1 }, spec, 1, true, true, w[8] > 64 ? 64 : w[8]); }
+#define VA(V) VR(V, Q4_K, q4_k) VR(V, Q5_K, q5_k) VR(V, Q6_K, q6_k)
+        VA(k2) VA(k4) VA(k8) VA(a) VA(ab) VA(aw) VA(abw)
+#undef VA
+#undef VR
+        GGML_ASSERT(ok);
+    }
     if (device->integer_dot_product && device->integer_dot_signed && device->mmid_rows_mode >= 0 &&
         (device->mmid_rows_mode > 0 || ggml_vk_mmid_rows_default_on(device))) {
         const std::vector<uint32_t> spec = { mmid_rows_wg, mmid_rows_tile };
@@ -8107,7 +8142,7 @@ static void ggml_vk_matmul_id(
     const uint32_t tiles_y = std::min(max_tiles, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     const std::array<uint32_t, 3> elements = { m, tiles_y * pipeline->wg_denoms[1], uint32_t(CEIL_DIV(max_tiles, tiles_y)) };
     for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
-        if (pipeline == ctx->device->pipeline_mmid_vecrows[t]) {
+        if (getenv("GGML_VK_HACK_VECROWS") && pipeline == ctx->device->pipeline_mmid_vecrows[t]) {
             // expert_i1 carries the offset of the row id list; the tile list is bound in place of ids
             const vk_mat_vec_id_push_constants pcv = { k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, 0,
                                                        nei0, ne11, row_ids_offset, 0 };

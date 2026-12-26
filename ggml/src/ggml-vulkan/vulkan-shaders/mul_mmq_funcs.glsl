@@ -972,6 +972,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#ifndef MMQ_REG_B
 void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
         const uint ib_outer = ib / 4;
@@ -1021,3 +1022,4 @@ void block_b_to_registers(const uint ib) {
     }
 #endif
 }
+#endif

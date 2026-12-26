@@ -12,6 +12,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_integer_dot_product : require
 
+#ifdef ROWS_SPLIT
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
+
 #include "types.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -56,6 +60,18 @@ layout (push_constant) uniform parameter
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 128;  // = weight rows per workgroup
 layout (constant_id = 1) const uint NC = 16;           // activation rows per tile (multiple of 4)
+
+#ifdef ROWS_SPLIT
+// EXPERIMENT: SPLIT invocations share a weight row, each takes every SPLIT-th superblock
+layout (constant_id = 2) const uint SPLIT = 2;
+float split_add(float v) {
+    if (SPLIT == 8) { return subgroupClusteredAdd(v, 8); }
+    if (SPLIT == 4) { return subgroupClusteredAdd(v, 4); }
+    return subgroupClusteredAdd(v, 2);
+}
+#else
+const uint SPLIT = 1;
+#endif
 
 // first uvec4 of each activation row in the tile
 uint b_base[NC];
@@ -307,8 +323,14 @@ void main() {
     const uint nc = data_row_map[2 + 2 * tile_idx];          // valid activation rows in this tile
     const uint row_begin = tile_idx * NC;
 
-    const uint row = gl_WorkGroupID.x * BLOCK_SIZE + gl_LocalInvocationID.x;
-    const bool row_ok = row < p.M;
+#ifdef ROWS_SPLIT
+    const uint lid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+#else
+    const uint lid = gl_LocalInvocationID.x;
+#endif
+    const uint sb0 = lid % SPLIT;
+    const uint row = gl_WorkGroupID.x * (BLOCK_SIZE / SPLIT) + lid / SPLIT;
+    const bool row_ok = row < p.M && sb0 == 0;
     // lanes past the last row read the last row, to stay in bounds
     const uint row_ld = min(row, p.M - 1u);
 
@@ -332,17 +354,23 @@ void main() {
     }
 
     // load the next superblock before the current one is used
-    wblk cur = load_wblk(ib_row);
-    for (uint sb = 0; sb < nsb; sb++) {
+    wblk cur = load_wblk(ib_row + (sb0 < nsb ? sb0 : 0));
+    for (uint sb = sb0; sb < nsb; sb += SPLIT) {
         wblk nxt = cur;
-        if (sb + 1 < nsb) {
-            nxt = load_wblk(ib_row + sb + 1);
+        if (sb + SPLIT < nsb) {
+            nxt = load_wblk(ib_row + sb + SPLIT);
         }
         [[dont_unroll]] for (uint g = 0; g < ITERS_PER_SB; g++) {
             compute_iter(select_iter(cur, g), sb, g, nc, acc);
         }
         cur = nxt;
     }
+
+#ifdef ROWS_SPLIT
+    [[unroll]] for (uint c = 0; c < NC; c++) {
+        acc[c] = split_add(acc[c]);
+    }
+#endif
 
     if (row_ok) {
         [[unroll]] for (uint c = 0; c < NC; c++) {
