@@ -1210,6 +1210,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_count_experts;
     vk_pipeline pipeline_count_experts_bf16;
     vk_pipeline pipeline_mmid_rows[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_mmid_vecrows[GGML_TYPE_COUNT]; // experiment
     int32_t mmid_rows_mode = 0; // -1: disabled, 0: by device and rows per expert, 1: forced
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)

@@ -1,0 +1,132 @@
+#version 450
+
+// EXPERIMENT, not for merging: the mul_mat_vecq.comp layout (each weight row split over several invocations) applied to
+// the expert tile list of count_experts, with the number of concurrent rows and the invocations per row as knobs.
+// NUM_ROWS weight rows per workgroup; ROW_GROUPS groups of LANES = BLOCK_SIZE / ROW_GROUPS invocations, each group
+// computes NUM_ROWS / ROW_GROUPS rows. ROW_GROUPS = 1 is the existing mat-vec layout.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+
+#define MMQ
+#define B_TYPE block_q8_1_x4
+#define MUL_MAT_ID
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout (constant_id = 4) const uint ROW_GROUPS = 1;
+
+#define K_PER_ITER 16
+
+const uint LANES = BLOCK_SIZE / ROW_GROUPS;
+const uint RPL = NUM_ROWS / ROW_GROUPS;     // rows per invocation
+
+int32_t cache_b_qs[K_PER_ITER / 4];
+vec2 cache_b_ds;
+
+#include "mul_mat_vecq_funcs.glsl"
+
+uint b_base[NUM_COLS];
+
+float cluster_add(float v) {
+    if (LANES == 64) { return subgroupClusteredAdd(v, 64); }
+    if (LANES == 32) { return subgroupClusteredAdd(v, 32); }
+    if (LANES == 16) { return subgroupClusteredAdd(v, 16); }
+    if (LANES == 8)  { return subgroupClusteredAdd(v, 8); }
+    if (LANES == 4)  { return subgroupClusteredAdd(v, 4); }
+    if (LANES == 2)  { return subgroupClusteredAdd(v, 2); }
+    return v;
+}
+
+void main() {
+    const uint tile_idx = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile_idx >= uint(data_ids[0])) {
+        return;
+    }
+    const uint expert = uint(data_ids[1 + 2 * tile_idx]);
+    const uint nc     = uint(data_ids[2 + 2 * tile_idx]);
+
+    // require_full_subgroups and a workgroup of one subgroup: the subgroup id order is the local id order
+    const uint tid   = gl_SubgroupInvocationID;
+    const uint lane  = tid % LANES;
+    const uint group = tid / LANES;
+
+    uint rids[NUM_COLS];
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+        rids[c] = 0;
+        b_base[c] = 0;
+        if (c < nc) {
+            const uint rid = uint(data_ids[p.expert_i1 + tile_idx * NUM_COLS + c]);
+            rids[c] = rid;
+            b_base[c] = ((rid >> 16) * p.batch_stride_b + ((rid & 0xffffu) % p.ne11) * p.stride_b) / QUANT_K_Q8_1;
+        }
+    }
+
+    const uint M = p.stride_d;
+    const uint first_row = NUM_ROWS * gl_WorkGroupID.x + group * RPL;
+    const uint a_base = (expert * (p.batch_stride_a / QUANT_K)) * (QUANT_K / QUANT_K_Q8_1);
+    const uint row_blocks = p.stride_a / QUANT_K_Q8_1;
+
+    float temp[NUM_COLS][RPL];
+    [[unroll]] for (uint c = 0; c < NUM_COLS; ++c) {
+        [[unroll]] for (uint n = 0; n < RPL; ++n) {
+            temp[c][n] = 0.0;
+        }
+    }
+
+    [[dont_unroll]] for (uint col = lane * K_PER_ITER; col < p.ncols; col += K_PER_ITER * LANES) {
+        const uint b_qs_idx = LANES == 1 ? (col / K_PER_ITER) % 2 : lane % 2;
+        a_tile a_tiles[RPL];
+        [[unroll]] for (uint n = 0; n < RPL; ++n) {
+            const uint row = min(first_row + n, M - 1);
+            a_tiles[n] = load_a_tile(a_base + row * row_blocks + col / QUANT_K_Q8_1, b_qs_idx);
+        }
+        [[unroll]] for (uint c0 = 0; c0 < NUM_COLS; c0 += 4) {
+            if (c0 < nc) {
+                [[unroll]] for (uint cc = 0; cc < 4; ++cc) {
+                    const uint c = c0 + cc;
+                    const uint ib = b_base[c] + col / QUANT_K_Q8_1;
+                    const uint ob = ib / 4;
+                    const uint in_ = ib % 4;
+                    cache_b_ds = vec2(data_b[ob].ds[in_]);
+                    [[unroll]] for (uint i = 0; i < 4; ++i) {
+                        cache_b_qs[i] = data_b[ob].qs[in_ * 8 + b_qs_idx * 4 + i];
+                    }
+                    [[unroll]] for (uint n = 0; n < RPL; ++n) {
+                        temp[c][n] += dot_a_tile(a_tiles[n]);
+                    }
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint c0 = 0; c0 < NUM_COLS; c0 += 4) {
+        if (c0 < nc) {
+            [[unroll]] for (uint cc = 0; cc < 4; ++cc) {
+                [[unroll]] for (uint n = 0; n < RPL; ++n) {
+                    temp[c0 + cc][n] = cluster_add(temp[c0 + cc][n]);
+                }
+            }
+        }
+    }
+
+    // spread the stores over the group's invocations, as mul_mat_vec_base.glsl does
+    [[unroll]] for (uint e0 = 0; e0 < NUM_COLS * RPL; e0 += LANES) {
+        const uint e = e0 + lane;
+        const uint c = e / RPL;
+        const uint n = e % RPL;
+        if (c < nc && first_row + n < M) {
+            float v = 0.0;
+            uint rid = 0;
+            [[unroll]] for (uint cc = 0; cc < NUM_COLS; ++cc) {
+                if (cc == c) { rid = rids[cc]; }
+                [[unroll]] for (uint nn = 0; nn < RPL; ++nn) {
+                    if (cc * RPL + nn == e) { v = temp[cc][nn]; }
+                }
+            }
+            data_d[(rid >> 16) * p.batch_stride_d + (rid & 0xffffu) * p.stride_d + first_row + n] = v;
+        }
+    }
+}

@@ -605,6 +605,7 @@ void process_shaders() {
         // MUL_MAT_ID with few rows per expert
         if (tname == "q4_k" || tname == "q5_k" || tname == "q6_k") {
             string_to_spv("mul_mat_id_rows_" + tname + "_q8_1", "mul_mat_id_rows.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
+            string_to_spv("mul_mat_id_vecrows_" + tname + "_q8_1", "mul_mat_id_vecrows.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
         }
 
         // Dequant shaders

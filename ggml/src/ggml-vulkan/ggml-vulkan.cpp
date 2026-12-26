@@ -4059,6 +4059,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) {
             return 4u;
         }
+        static const char * hr = getenv("GGML_VK_HACK_ID_ROWS");
+        if (hr) { return (uint32_t) atoi(hr); }
         return is_rdna3_or_4 ? 4u : rows;
     };
     uint32_t rm_iq = 2 * rm_kq;
@@ -4991,6 +4993,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_count_experts_bf16, "count_experts_bf16", count_experts_bf16_len, count_experts_bf16_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
     }
 
+    // experiment: "<rows per workgroup>,<row groups>"
+    if (const char * vr = getenv("GGML_VK_HACK_VECROWS")) {
+        uint32_t R = 4, G = 1;
+        GGML_ASSERT(sscanf(vr, "%u,%u", &R, &G) == 2 && R % G == 0 && device->subgroup_size % G == 0);
+        const std::vector<uint32_t> spec = { device->subgroup_size, R, mmid_rows_tile, 0, G };
+        const std::array<uint32_t, 3> wg_denoms = { R, mmid_rows_tile, 1 };
+        fprintf(stderr, "HACK_VECROWS rows=%u groups=%u subgroup=%u\n", R, G, device->subgroup_size);
+#define VR(T, t) ggml_vk_create_pipeline(device, device->pipeline_mmid_vecrows[GGML_TYPE_ ## T], "mul_mat_id_vecrows_" #t "_q8_1", mul_mat_id_vecrows_ ## t ## _q8_1_len, mul_mat_id_vecrows_ ## t ## _q8_1_data, "main", 6, sizeof(vk_mat_vec_id_push_constants), wg_denoms, spec, 1, true, true, device->subgroup_size);
+        VR(Q4_K, q4_k) VR(Q5_K, q5_k) VR(Q6_K, q6_k)
+#undef VR
+    }
     if (device->integer_dot_product && device->integer_dot_signed && device->mmid_rows_mode >= 0 &&
         (device->mmid_rows_mode > 0 || ggml_vk_mmid_rows_default_on(device))) {
         const std::vector<uint32_t> spec = { mmid_rows_wg, mmid_rows_tile };
@@ -8093,6 +8106,15 @@ static void ggml_vk_matmul_id(
                                               scale.per_expert, scale.ne0, fp8.stride_a_k, fp8.stride_scale, fp8.stride_scale_expert, fp8.a_index_size };
     const uint32_t tiles_y = std::min(max_tiles, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     const std::array<uint32_t, 3> elements = { m, tiles_y * pipeline->wg_denoms[1], uint32_t(CEIL_DIV(max_tiles, tiles_y)) };
+    for (ggml_type t : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        if (pipeline == ctx->device->pipeline_mmid_vecrows[t]) {
+            // expert_i1 carries the offset of the row id list; the tile list is bound in place of ids
+            const vk_mat_vec_id_push_constants pcv = { k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d, 0,
+                                                       nei0, ne11, row_ids_offset, 0 };
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, d, d, expert_count_buf }, pcv, elements);
+            return;
+        }
+    }
     // the bf16-dst ID pipelines carry one extra weight-scale descriptor, see ggml_vk_matmul
     const vk_subbuffer scale_sb = scale.ne0 != 0 ? scale.sb : d;
     if (dst_type == GGML_TYPE_BF16) {
@@ -10155,6 +10177,10 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         (ctx->device->mmid_rows_mode > 0 || (nei0 * nei1) <= (uint64_t)ggml_vk_mmid_rows_max_rpe(src0->type) * n_as)) {
         pipeline = ctx->device->pipeline_mmid_rows[src0->type];
     }
+    if (quantize_y && !qx_needs_dequant && dst->type == GGML_TYPE_F32 && ctx->device->pipeline_mmid_vecrows[src0->type] &&
+        ne10 % 256 == 0 && ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange) {
+        pipeline = ctx->device->pipeline_mmid_vecrows[src0->type];
+    }
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
@@ -11119,7 +11145,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 static bool ggml_vk_use_mul_mat_vec_id(const vk_device & device, const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * ids  = dst->src[2];
-    bool use_vec_id = ids->ne[1] <= 8;
+    static const char * hm = getenv("GGML_VK_HACK_ID_MAX");
+    bool use_vec_id = ids->ne[1] <= (hm ? atoi(hm) : 8);
     if (!device->coopmat2) {
         // Tiled mul_mat_id is slow at low batch without coopmat2; keep the
         // vector path while the routed density is low.
